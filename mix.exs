@@ -80,7 +80,7 @@ defmodule BB.Ufactory.MixProject do
 
   defp deps do
     [
-      {:bb, "~> 0.33.2"},
+      {:bb, "~> 0.39.0"},
 
       # dev/test
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},

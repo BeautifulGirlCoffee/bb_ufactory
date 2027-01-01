@@ -57,7 +57,7 @@ end
 ## Requirements
 
 - UFactory xArm arm connected via Ethernet
-- BB framework (`~> 0.33.2`)
+- Beam Bots, installed automatically with `bb_ufactory`
 
 ## Usage
 

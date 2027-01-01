@@ -52,6 +52,12 @@ defmodule BB.Ufactory.Sensor.CollisionTest do
       BB
       |> stub(:subscribe, fn _robot, _path -> :ok end)
 
+      BB.Safety
+      |> expect(:register, fn Collision, registration ->
+        assert registration == [robot: TestRobot, path: [:collision]]
+        :ok
+      end)
+
       assert {:ok, state} = Collision.init(make_opts(sensitivity: 3))
       assert state.controller == :xarm
       assert state.bb.robot == TestRobot

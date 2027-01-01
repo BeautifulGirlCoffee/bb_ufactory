@@ -100,6 +100,8 @@ defmodule BB.Ufactory.Actuator.Joint do
         {:stop, {:unsupported_transmission, List.last(bb.path)}}
 
       true ->
+        BB.Safety.register(__MODULE__, robot: bb.robot, path: bb.path)
+
         model_limits = Enum.at(model_config.limits, joint - 1)
         limits = intersect_topology_limits(opts, model_limits)
         max_speed = model_config.max_speed_rads

@@ -11,7 +11,7 @@ This tutorial walks you through connecting a UFactory xArm6 to the
 
 ## Prerequisites
 
-- Elixir 1.19+ and Mix
+- Elixir 1.20+ and Mix
 - A UFactory xArm arm reachable on your network (or just a machine to run simulation)
 - The arm's IP address (check UFactory's xArm Studio or your router's DHCP table)
 
@@ -22,13 +22,12 @@ Add `bb_ufactory` to your `mix.exs` dependencies:
 ```elixir
 def deps do
   [
-    {:bb, "~> 0.33.2"},
     {:bb_ufactory, "~> 0.2"}
   ]
 end
 ```
 
-Then fetch:
+Mix will fetch the Beam Bots version required by your `bb_ufactory` release:
 
 ```bash
 mix deps.get
@@ -203,7 +202,7 @@ If BB reports `{:error, {:disarm_failed, failures}}`, the driver could not
 confirm disarm. Use the reported failure to diagnose the command connection
 or firmware state. After verifying the hardware is safe and restoring
 connectivity, an operator can call `BB.Safety.force_disarm/1` to acknowledge
-the fault. BB 0.33.2 restarts a stopped topology and returns it to
+the fault. BB restarts a stopped topology and returns it to
 `:disarmed` when reconnect succeeds.
 
 ## Subscribing to Joint State

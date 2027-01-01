@@ -86,6 +86,8 @@ defmodule BB.Ufactory.Actuator.Cartesian do
         _ -> nil
       end
 
+    BB.Safety.register(__MODULE__, robot: bb.robot, path: bb.path)
+
     {:ok,
      %{
        bb: bb,

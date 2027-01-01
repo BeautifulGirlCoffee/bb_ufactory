@@ -67,7 +67,7 @@ defmodule BB.Ufactory.Sensor.ForceTorqueTest do
       assert_receive {:enable_sent, ^expected_frame}, 500
     end
 
-    test "registers the enable frame for re-arm (sensor is disabled on disarm)" do
+    test "registers the disarm callback and the enable frame for re-arm" do
       expected_frame = Protocol.cmd_ft_sensor_enable(0, true)
       test_pid = self()
 
@@ -83,6 +83,12 @@ defmodule BB.Ufactory.Sensor.ForceTorqueTest do
 
       BB
       |> stub(:subscribe, fn _robot, _path -> :ok end)
+
+      BB.Safety
+      |> expect(:register, fn ForceTorque, registration ->
+        assert registration == [robot: TestRobot, path: [:wrench], opts: make_opts()]
+        :ok
+      end)
 
       assert {:ok, _state} = ForceTorque.init(make_opts())
       assert_receive {:registered, [^expected_frame]}, 500

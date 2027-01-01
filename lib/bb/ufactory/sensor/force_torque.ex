@@ -90,6 +90,12 @@ defmodule BB.Ufactory.Sensor.ForceTorque do
 
     BB.subscribe(bb.robot, [:sensor, controller, :wrench])
 
+    BB.Safety.register(__MODULE__,
+      robot: bb.robot,
+      path: bb.path,
+      opts: [bb: bb, controller: controller]
+    )
+
     {:ok, %{bb: bb, controller: controller}}
   end
 

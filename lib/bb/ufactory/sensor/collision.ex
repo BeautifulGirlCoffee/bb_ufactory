@@ -110,6 +110,7 @@ defmodule BB.Ufactory.Sensor.Collision do
     maybe_send_config(bb, controller, sensitivity, rebound, self_collision_check)
 
     BB.subscribe(bb.robot, [:sensor, controller, :arm_status])
+    BB.Safety.register(__MODULE__, robot: bb.robot, path: bb.path)
 
     {:ok, %{bb: bb, controller: controller}}
   end

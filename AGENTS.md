@@ -193,7 +193,7 @@ Test files mirror the `lib/` structure:
 
 ## Dependencies
 
-- `bb ~> 0.33.2` — The Beam Bots robotics framework
+- `bb ~> 0.39.0` — The Beam Bots robotics framework
 
 ## Reference Material
 
