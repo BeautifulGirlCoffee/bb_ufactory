@@ -69,13 +69,20 @@ defmodule BB.Ufactory.Actuator.Joint do
 
   require Logger
 
+  alias BB.Actuator.MotorProfile
   alias BB.Error.Protocol.Ufactory.CommandFailed
   alias BB.Message
   alias BB.Message.Actuator.BeginMotion
   alias BB.Message.Actuator.Command
   alias BB.Ufactory.ArmSession
+  alias BB.Ufactory.Options
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
+
+  # The hardware binding and the sensor or joint configuration are fixed
+  # for this process. A changed binding requires a controlled restart.
+  @impl BB.Actuator
+  def handle_options(_opts, _state), do: {:error, :restart_required}
 
   @impl BB.Actuator
   def init(opts) do
@@ -101,22 +108,10 @@ defmodule BB.Ufactory.Actuator.Joint do
         {:stop, {:unsupported_transmission, List.last(bb.path)}}
 
       true ->
-        BB.Safety.register(__MODULE__, robot: bb.robot, path: bb.path)
-
+        profile = Keyword.get(opts, :motor_profile) || %MotorProfile{}
         model_limits = Enum.at(model_config.limits, joint - 1)
-        limits = intersect_topology_limits(opts, model_limits)
-        max_speed = model_config.max_speed_rads
-
-        state = %{
-          bb: bb,
-          joint: joint,
-          controller: controller,
-          ets: ets,
-          limits: limits,
-          max_speed: max_speed
-        }
-
-        {:ok, state}
+        state = %{bb: bb, joint: joint, controller: controller, ets: ets}
+        configure_limits(state, profile, model_limits, model_config.max_speed_rads)
     end
   end
 
@@ -143,7 +138,7 @@ defmodule BB.Ufactory.Actuator.Joint do
     # Pin this command to the current table, keeping its registered name
     # in long-lived state for future arm sessions.
     with {:ok, table} <- ArmSession.table(state.ets, epoch),
-         :ok <- dispatch(message, %{state | ets: table}) do
+         :ok <- apply_command(message, %{state | ets: table}) do
       {:noreply, state}
     else
       :error -> {:reply, CommandFailed.reply(:motion, :inactive_arm_epoch), state}
@@ -152,6 +147,13 @@ defmodule BB.Ufactory.Actuator.Joint do
   rescue
     # The controller can die between the epoch check and the ETS write.
     ArgumentError -> {:reply, CommandFailed.reply(:motion, :controller_unavailable), state}
+  end
+
+  defp apply_command(message, state) do
+    # Refresh the limits before the target in case the controller and its
+    # table were replaced. Stop/Hold use the same profile as Position.
+    :ets.insert(state.ets, {{:rate_limits, state.joint}, {state.max_speed, state[:max_acceleration]}})
+    dispatch(message, state)
   end
 
   defp dispatch(%Message{payload: %Command.Position{} = cmd, arm_epoch: epoch}, state) do
@@ -171,6 +173,9 @@ defmodule BB.Ufactory.Actuator.Joint do
         # (it skips ticks while any joint's position is unknown), so
         # clearing the pending target cancels the motion outright.
         clear_set_position(state.ets, state.joint)
+
+      :stale ->
+        CommandFailed.reply(:stop, :stale_feedback)
     end
   end
 
@@ -186,6 +191,9 @@ defmodule BB.Ufactory.Actuator.Joint do
         )
 
         CommandFailed.reply(:hold, :position_unknown)
+
+      :stale ->
+        CommandFailed.reply(:hold, :stale_feedback)
     end
   end
 
@@ -202,14 +210,17 @@ defmodule BB.Ufactory.Actuator.Joint do
   # firmware enforces the factory limits regardless). Hand-built option
   # lists (tests, scripts) carry no profile — fall back to the model limits.
   # Motor space equals joint space here because init refuses transmissions.
-  defp intersect_topology_limits(opts, {model_lower, model_upper} = model_limits) do
-    case Keyword.get(opts, :motor_profile) do
-      %BB.Actuator.MotorProfile{motor_lower: lower, motor_upper: upper}
-      when is_number(lower) and is_number(upper) ->
-        {max(model_lower, lower * 1.0), min(model_upper, upper * 1.0)}
+  defp configure_limits(state, profile, {model_lower, model_upper}, model_speed) do
+    lower = max(model_lower, profile.motor_lower || model_lower)
+    upper = min(model_upper, profile.motor_upper || model_upper)
+    speed = min(model_speed, profile.motor_velocity_limit || model_speed)
+    accel = profile.motor_acceleration_limit
 
-      _ ->
-        model_limits
+    if lower <= upper and Options.rate?(speed) and (is_nil(accel) or Options.rate?(accel)) do
+      BB.Safety.register(__MODULE__, robot: state.bb.robot, path: state.bb.path)
+      {:ok, Map.merge(state, %{limits: {lower, upper}, max_speed: speed, max_acceleration: accel})}
+    else
+      {:stop, {:invalid_joint_limits, state.joint}}
     end
   end
 
@@ -249,8 +260,15 @@ defmodule BB.Ufactory.Actuator.Joint do
   defp brake_at_current(state, epoch) do
     case :ets.lookup(state.ets, state.joint) do
       [{_joint, cur_pos, _cur_torq, _sp, _sv, _epoch}] when is_number(cur_pos) ->
-        write_set_position(state.ets, state.joint, cur_pos, nil, epoch)
-        :ok
+        expiry = :ets.lookup_element(state.ets, :feedback_until, 2, nil)
+        if is_integer(expiry) and System.monotonic_time(:millisecond) <= expiry do
+          write_set_position(state.ets, state.joint, cur_pos, nil, epoch)
+          :ok
+        else
+          # Do not resume the old target if reports come back.
+          clear_set_position(state.ets, state.joint)
+          :stale
+        end
 
       _ ->
         :no_feedback
@@ -288,8 +306,8 @@ defmodule BB.Ufactory.Actuator.Joint do
   defp publish_begin_motion(%Command.Position{} = cmd, target, cur_pos, state) do
     initial = cur_pos || target
     travel = abs(target - initial)
-    # Estimate travel time (ms); clamp denominator to avoid division by zero.
-    travel_ms = round(travel / max(state.max_speed, 0.001) * 1000)
+    speed = min(max(cmd.velocity || state.max_speed, 0.01), state.max_speed)
+    travel_ms = round(travel / speed * 1000)
     expected_arrival = System.monotonic_time(:millisecond) + travel_ms
 
     actuator_name = List.last(state.bb.path)

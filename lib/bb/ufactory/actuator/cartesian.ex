@@ -70,6 +70,7 @@ defmodule BB.Ufactory.Actuator.Cartesian do
   alias BB.Message.Actuator.BeginMotion
   alias BB.Ufactory.Message.Command.CartesianMove
   alias BB.Ufactory.CommandSocket
+  alias BB.Ufactory.Options
   alias BB.Ufactory.Protocol
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
@@ -81,6 +82,13 @@ defmodule BB.Ufactory.Actuator.Cartesian do
     speed = Keyword.get(opts, :speed, 100.0)
     acceleration = Keyword.get(opts, :acceleration, 2000.0)
 
+    case check_rates(speed, acceleration) do
+      :ok -> start(bb, controller, speed, acceleration, opts)
+      {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  defp start(bb, controller, speed, acceleration, opts) do
     ets =
       case BB.Process.call(bb.robot, controller, :get_ets) do
         ref when is_reference(ref) or is_atom(ref) -> ref
@@ -92,11 +100,26 @@ defmodule BB.Ufactory.Actuator.Cartesian do
     {:ok,
      %{
        bb: bb,
+       options: Map.new(opts),
        controller: controller,
        speed: speed * 1.0,
        acceleration: acceleration * 1.0,
        ets: ets
      }}
+  end
+
+  @impl BB.Actuator
+  def handle_options(opts, state) do
+    with {:ok, next} <- Options.change(opts, state, [:speed, :acceleration]),
+         :ok <- check_rates(next.speed, next.acceleration) do
+      {:ok, next}
+    end
+  end
+
+  defp check_rates(speed, acceleration) do
+    if Options.rate?(speed) and Options.rate?(acceleration),
+      do: :ok,
+      else: CommandFailed.reply(:cartesian_configuration, :invalid_rate)
   end
 
   # ── disarm/1 — controller handles hardware stop ──────────────────────────────
@@ -117,6 +140,22 @@ defmodule BB.Ufactory.Actuator.Cartesian do
 
   @impl BB.Actuator
   def handle_command(%Message{payload: %CartesianMove{} = cmd} = message, state) do
+    # A caller can construct a struct without going through Message.new.
+    with :ok <- CartesianMove.validate(cmd),
+         :ok <- move(cmd, message, state) do
+      {:noreply, state}
+    else
+      {:error, reason} -> {:reply, CommandFailed.reply(:cartesian_move, reason), state}
+    end
+  end
+
+  def handle_command(%Message{payload: payload}, state) do
+    {:reply, {:error, {:unsupported_command, payload.__struct__}}, state}
+  end
+
+  # ── Private helpers ──────────────────────────────────────────────────────────
+
+  defp move(cmd, message, state) do
     # The payload accepts integers for ergonomics (`x: 300`); normalize to
     # floats before they reach the fp32 encoders.
     pose = {
@@ -131,19 +170,7 @@ defmodule BB.Ufactory.Actuator.Cartesian do
     speed = :erlang.float(cmd.speed || state.speed)
     accel = :erlang.float(cmd.acceleration || state.acceleration)
 
-    case send_cartesian(pose, speed, accel, message, state) do
-      :ok -> {:noreply, state}
-      {:error, reason} -> {:reply, CommandFailed.reply(:cartesian_move, reason), state}
-    end
-  end
 
-  def handle_command(%Message{payload: payload}, state) do
-    {:reply, {:error, {:unsupported_command, payload.__struct__}}, state}
-  end
-
-  # ── Private helpers ──────────────────────────────────────────────────────────
-
-  defp send_cartesian(pose, speed, accel, message, state) do
     frame = Protocol.cmd_move_cartesian(0, pose, speed, accel)
 
     case CommandSocket.call(

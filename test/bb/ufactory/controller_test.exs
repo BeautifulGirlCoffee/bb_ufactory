@@ -170,6 +170,7 @@ defmodule BB.Ufactory.ControllerTest do
       model_config: %{joints: 6, max_speed_rads: :math.pi(), limits: []},
       controller_name: :xarm,
       loop: BB.Loop.new(%{robot: TestRobot, path: [:xarm]}, clock: {:rate, 100}),
+      heartbeat_ref: nil,
       heartbeat_interval_ms: 1_000,
       disarm_action: :stop,
       cmd_socket: cmd_socket,
@@ -186,6 +187,7 @@ defmodule BB.Ufactory.ControllerTest do
       report_reconnect_pending: false,
       move_skip_logged: false,
       last_report_at: nil,
+      last_sample_ns: nil,
       feedback_stale_since: nil,
       feedback_stale_logged: false,
       report_stale_ms: 250,
@@ -1511,6 +1513,16 @@ defmodule BB.Ufactory.ControllerTest do
       max_speed = state.model_config.max_speed_rads
       positions = List.duplicate(0.5, 6)
       assert data == Protocol.cmd_move_joints(0, positions, max_speed, max_speed * 10.0)
+    end
+
+    test "limits the whole batch by the tightest active velocity and acceleration caps",
+        %{state: state, cmd_server: cmd_server} do
+      for i <- 1..6, do: :ets.insert(state.ets, {i, 0.0, 0.0, 0.5, 1.0, @epoch})
+      :ets.insert(state.ets, {{:rate_limits, 1}, {0.2, nil}})
+      :ets.insert(state.ets, {{:rate_limits, 2}, {1.0, 0.7}})
+      assert {:noreply, _} = Controller.handle_info(:tick, state)
+      assert {:ok, data} = recv_all(cmd_server, 200)
+      assert data == Protocol.cmd_move_joints(0, List.duplicate(0.5, 6), 0.2, 0.7)
     end
 
     test "does not send when no set_positions are pending", %{

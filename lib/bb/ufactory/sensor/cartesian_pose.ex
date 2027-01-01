@@ -23,6 +23,11 @@ defmodule BB.Ufactory.Sensor.CartesianPose do
   alias BB.Message
   alias BB.Ufactory.Message.CartesianPose
 
+  # The hardware binding and the sensor or joint configuration are fixed
+  # for this process. A changed binding requires a controlled restart.
+  @impl BB.Sensor
+  def handle_options(_opts, _state), do: {:error, :restart_required}
+
   @impl BB.Sensor
   def init(opts) do
     bb = Keyword.fetch!(opts, :bb)

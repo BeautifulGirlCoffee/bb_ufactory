@@ -37,6 +37,9 @@ defmodule BB.Ufactory.Message.Command.CartesianMove do
       BB.call(MyRobot, :tcp, {:command, %{msg | arm_epoch: epoch}})
   """
 
+  alias BB.Error.Protocol.Ufactory.CommandFailed
+  alias BB.Ufactory.Options
+
   defstruct [:x, :y, :z, :roll, :pitch, :yaw, :speed, :acceleration, :command_id]
 
   # `number` rather than `float`: `x: 300` is as natural as `x: 300.0`, and
@@ -77,4 +80,16 @@ defmodule BB.Ufactory.Message.Command.CartesianMove do
           acceleration: number() | nil,
           command_id: reference() | nil
         }
+
+  @impl BB.Message
+  def validate(move) do
+    case Enum.find([:x, :y, :z, :roll, :pitch, :yaw, :speed, :acceleration],
+           fn key -> not valid?(key, Map.fetch!(move, key)) end) do
+      nil -> :ok
+      key -> CommandFailed.reply(:cartesian_move, {:invalid_field, key})
+    end
+  end
+
+  defp valid?(key, n) when key in [:speed, :acceleration], do: is_nil(n) or Options.rate?(n)
+  defp valid?(_, n), do: Options.fp32?(n)
 end

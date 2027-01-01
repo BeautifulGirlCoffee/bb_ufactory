@@ -168,4 +168,108 @@ defmodule BB.Ufactory do
   - **Modbus-TCP variant:** The protocol identifier in the header is `0x0002` (not the standard
     Modbus `0x0000`). The developer manual is the authoritative spec.
   """
+
+  alias BB.Error.State.ActuatorNotRunning
+  alias BB.Error.State.CommandPending
+  alias BB.Math.Transform
+  alias BB.Math.Vec3
+  alias BB.Message
+  alias BB.Message.Geometry
+  alias BB.Ufactory.Message.CartesianPose
+  alias BB.Ufactory.Message.Command.CartesianMove
+  alias BB.Ufactory.Message.Wrench
+  alias BB.Ufactory.Options
+
+  @move_options [
+    delivery: [type: {:in, [:call, :direct]}, default: :call],
+    position_unit: [type: {:in, [:millimeter, :meter]}, default: :millimeter]
+  ]
+
+  @doc """
+  Send a validated Cartesian move under the current BB arm epoch.
+
+  Pass `attrs` as the fields of `BB.Ufactory.Message.Command.CartesianMove`. The
+  default linear units are mm, mm/s and mm/s². `position_unit: :meter` accepts
+  m, m/s and m/s² instead. Angles always use radians. Omitted rates use
+  the actuator's configured defaults.
+
+  A synchronous call returns `{:ok, :accepted}` on driver acceptance. With
+  `delivery: :direct` the caller gets `{:ok, id}` after dispatch and can receive
+  `{:bb, :command_rejected, actuator, id, reason}`. Supply a `command_id`
+  reference or use the generated one. Neither delivery confirms physical
+  arrival. A timeout leaves delivery uncertain, so do not blindly retry.
+  """
+  @spec move_cartesian(module(), atom(), keyword(), keyword()) ::
+          {:ok, :accepted | reference()} | {:error, term()}
+  def move_cartesian(robot, actuator, attrs, opts \\ []) do
+    with {:ok, opts} <- Spark.Options.validate(opts, @move_options),
+         {:ok, message} <- CartesianMove.new(actuator, in_millimeters(attrs, opts[:position_unit])) do
+      message = case BB.Safety.epoch(robot) do
+        {:ok, epoch} -> %{message | arm_epoch: epoch}
+        :error -> message
+      end
+
+      deliver(robot, actuator, message, opts[:delivery])
+    end
+  end
+
+  defp in_millimeters(attrs, :millimeter), do: attrs
+
+  defp in_millimeters(attrs, :meter) do
+    Enum.map(attrs, fn
+      {key, value} when key in [:x, :y, :z, :speed, :acceleration] ->
+        # Invalid values are refused by CartesianMove.validate/1.
+        {key, if(Options.fp32?(value), do: value * 1000, else: value)}
+      field -> field
+    end)
+  end
+
+  defp deliver(robot, actuator, message, :direct) do
+    if BB.Process.whereis(robot, actuator) == :undefined do
+      not_running(robot, actuator)
+    else
+      id = message.payload.command_id || make_ref()
+      message = put_in(message.payload.command_id, id)
+      :ok = BB.cast(robot, actuator, {:command, message, self()})
+      {:ok, id}
+    end
+  end
+
+  defp deliver(robot, actuator, message, :call) do
+    BB.call(robot, actuator, {:command, message}, 5_000)
+  catch
+    :exit, {:timeout, _} ->
+      {:error, CommandPending.exception(robot: robot, actuator: actuator, command: CartesianMove, timeout_ms: 5_000)}
+    :exit, {:noproc, _} -> not_running(robot, actuator)
+  end
+
+  defp not_running(robot, actuator) do
+    {:error, ActuatorNotRunning.exception(robot: robot, actuator: actuator, command: CartesianMove)}
+  end
+
+  @doc """
+  Convert a TCP pose or wrench report into a standard BB geometry message.
+
+  Keeps the source frame, envelope and timestamps. Translation is converted
+  to metres, orientation is a rigid transform and force and torque stay in
+  N and N·m. This does not transform a wrench into another coordinate frame.
+  """
+  @spec to_geometry(Message.t()) :: Message.t()
+  def to_geometry(%Message{payload: %CartesianPose{} = pose} = message) do
+    # xArm reports translation in the base frame and fixed-axis RPY.
+    # Compose T * Rz * Ry * Rx so the tool rotation never rotates its position.
+    transform = Transform.compose_all([
+      Transform.translation(Vec3.new(pose.x / 1000, pose.y / 1000, pose.z / 1000)),
+      Transform.rotation_z(pose.yaw),
+      Transform.rotation_y(pose.pitch),
+      Transform.rotation_x(pose.roll)
+    ])
+    %{message | payload: %Geometry.Pose{transform: transform}}
+  end
+
+  def to_geometry(%Message{payload: %Wrench{} = wrench} = message) do
+    force = Vec3.new(wrench.fx, wrench.fy, wrench.fz)
+    torque = Vec3.new(wrench.tx, wrench.ty, wrench.tz)
+    %{message | payload: %Geometry.Wrench{force: force, torque: torque}}
+  end
 end

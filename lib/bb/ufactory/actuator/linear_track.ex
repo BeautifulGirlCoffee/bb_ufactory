@@ -60,12 +60,12 @@ defmodule BB.Ufactory.Actuator.LinearTrack do
         doc: "Position command and feedback units. Use :meter for BB.Motion on a prismatic joint."
       ],
       speed: [
-        type: :pos_integer,
+        type: {:in, 1..9829},
         default: 200,
         doc: "Linear track speed in mm/s (default: 200)"
       ],
       stroke_mm: [
-        type: :pos_integer,
+        type: {:in, 1..1_073_741},
         default: 700,
         doc:
           "Track stroke length in millimetres; position commands are clamped to " <>
@@ -82,6 +82,7 @@ defmodule BB.Ufactory.Actuator.LinearTrack do
   alias BB.Message.Actuator.Command
   alias BB.Ufactory.Accessory
   alias BB.Ufactory.CommandSocket
+  alias BB.Ufactory.Options
   alias BB.Ufactory.Protocol
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
@@ -100,11 +101,20 @@ defmodule BB.Ufactory.Actuator.LinearTrack do
     {:ok,
      %{
        bb: bb,
+       options: Map.new(opts),
        controller: controller,
        speed: speed,
        stroke_mm: stroke_mm,
        mm_per_unit: mm_per_unit
      }}
+  end
+
+  @impl BB.Actuator
+  def handle_options(opts, state) do
+    with {:ok, next} <- Options.change(opts, state, [:speed, :stroke_mm]) do
+      Accessory.register_disarm(__MODULE__, opts)
+      {:ok, next}
+    end
   end
 
   # ── disarm/1 — disable track motor when arm disarms ──────────────────────────

@@ -25,6 +25,16 @@ defmodule BB.Ufactory.Accessory do
     :exit, reason -> {:error, reason}
   end
 
+  @spec replace(module(), atom(), atom(), [binary()]) :: :ok | {:error, atom()}
+  def replace(robot, controller, label, frames) do
+    key = {__MODULE__, controller, label}
+
+    case Registry.update_value(BB.Process.registry_name(robot), key, fn _ -> frames end) do
+      {^frames, _old} -> :ok
+      :error -> {:error, :accessory_not_registered}
+    end
+  end
+
   @doc "Returns the live accessories’ arm frames when a controller starts."
   @spec registrations(module(), atom()) :: [{atom(), [binary()]}]
   def registrations(robot, controller) do

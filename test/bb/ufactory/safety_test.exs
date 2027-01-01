@@ -136,7 +136,7 @@ defmodule BB.Ufactory.SafetyTest do
     @failure failure
     test "#{failure} latches the hardware session without enabling the replacement" do
       peer = start_robot(Module.concat(__MODULE__, @failure),
-        controller: [report_stale_ms: 20, feedback_loss_fatal_ms: 60])
+        controller: [report_stale_ms: 500, feedback_loss_fatal_ms: 100])
       arm(peer.robot, peer.cmd)
       {:ok, epoch} = Safety.epoch(peer.robot)
       old = BB.Process.whereis(peer.robot, :xarm)

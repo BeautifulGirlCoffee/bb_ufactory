@@ -42,6 +42,7 @@ defmodule BB.Ufactory.Actuator.JointTest do
     for i <- 1..6, do: :ets.insert(ets, {i, nil, nil, nil, nil, nil})
     :ets.insert(ets, {:arm, 0, 0, nil})
     :ets.insert(ets, {:arm_epoch, @epoch})
+    :ets.insert(ets, {:feedback_until, System.monotonic_time(:millisecond) + 1000})
     ets
   end
 
@@ -121,6 +122,28 @@ defmodule BB.Ufactory.Actuator.JointTest do
 
       assert {:ok, state} = Joint.init(opts)
       assert state.limits == {-1.0, 1.5}
+    end
+
+    test "one-sided position and rate limits survive in the batch, invalid profiles refuse startup" do
+      ets = make_ets()
+      BB.Process |> stub(:call, fn
+        TestRobot, :xarm, :get_ets -> ets
+        TestRobot, :xarm, :get_model_config -> @model_config
+      end)
+      BB |> stub(:publish, fn _, _, _ -> :ok end)
+      profile = %BB.Actuator.MotorProfile{motor_lower: -0.5, motor_velocity_limit: 0.2, motor_acceleration_limit: 0.7}
+      opts = [bb: %{robot: TestRobot, path: [:j2, :motor]}, joint: 2, controller: :xarm]
+
+      assert {:ok, state} = Joint.init([motor_profile: profile] ++ opts)
+      assert state.limits == {-0.5, @j2_upper}
+      assert {:noreply, _} = Joint.handle_command(%{position_msg(-1.0) | arm_epoch: @epoch}, state)
+      assert [{2, _, _, -0.5, _, _}] = :ets.lookup(ets, 2)
+      assert [{{:rate_limits, 2}, {0.2, 0.7}}] = :ets.lookup(ets, {:rate_limits, 2})
+
+      for invalid <- [%{profile | motor_lower: 4.0}, %{profile | motor_velocity_limit: 0.0},
+                       %{profile | motor_acceleration_limit: -1.0}] do
+        assert {:stop, {:invalid_joint_limits, 2}} = Joint.init([motor_profile: invalid] ++ opts)
+      end
     end
 
     test "a motor profile wider than the model limits does not widen them" do

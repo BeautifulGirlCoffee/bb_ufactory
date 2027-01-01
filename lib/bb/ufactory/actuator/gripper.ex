@@ -50,7 +50,7 @@ defmodule BB.Ufactory.Actuator.Gripper do
         doc: "Calibrated positive scale for metre-based position commands. Omit for pulse units."
       ],
       speed: [
-        type: :pos_integer,
+        type: {:in, 1..65_535},
         default: 1500,
         doc: "Gripper speed in pulse units per second (default: 1500)"
       ]
@@ -64,6 +64,7 @@ defmodule BB.Ufactory.Actuator.Gripper do
   alias BB.Message.Actuator.Command
   alias BB.Ufactory.Accessory
   alias BB.Ufactory.CommandSocket
+  alias BB.Ufactory.Options
   alias BB.Ufactory.Protocol
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
@@ -83,6 +84,7 @@ defmodule BB.Ufactory.Actuator.Gripper do
       {:ok,
        %{
          bb: bb,
+       options: Map.new(opts),
          controller: controller,
          speed: speed,
          meters_per_pulse: meters_per_pulse,
@@ -92,6 +94,17 @@ defmodule BB.Ufactory.Actuator.Gripper do
       {:stop, CommandFailed.exception(operation: :gripper_configuration, reason: :invalid_scale)}
     end
   end
+
+  @impl BB.Actuator
+  def handle_options(opts, state) do
+    with {:ok, next} <- Options.change(opts, state, [:speed]),
+         :ok <- Accessory.replace(state.bb.robot, state.controller, :gripper, arm_frames(next.speed)) do
+      Accessory.register_disarm(__MODULE__, opts)
+      {:ok, next}
+    end
+  end
+
+  defp arm_frames(speed), do: [Protocol.cmd_gripper_enable(0, true), Protocol.cmd_gripper_speed(0, speed)]
 
   # ── disarm/1 — disable gripper via controller ───────────────────────────────
 
@@ -127,7 +140,7 @@ defmodule BB.Ufactory.Actuator.Gripper do
   # Registers the enable + speed frames with the controller, which sends them
   # at the end of its arm sequence (or immediately if already armed).
   defp register_arm_frames(robot, controller, speed) do
-    frames = [Protocol.cmd_gripper_enable(0, true), Protocol.cmd_gripper_speed(0, speed)]
+    frames = arm_frames(speed)
 
     case Accessory.register(robot, controller, :gripper, frames) do
       :ok ->
