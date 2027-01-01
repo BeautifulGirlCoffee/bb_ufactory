@@ -68,7 +68,7 @@ defmodule MyApp.PickPlaceSimulatorTest do
 
   test "all poses in my pick sequence are reachable" do
     {:ok, cmd} = connect_command()
-    prepare_arm(cmd)
+    :ok = prepare_arm(cmd)
 
     for pose <- MyApp.PickSequence.poses() do
       assert {:ok, true} = reachable?(cmd, pose),

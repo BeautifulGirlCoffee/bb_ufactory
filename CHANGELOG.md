@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Disarmed parameter updates, labeled loop telemetry and ordered report
   timestamps. Add a joint source, velocity, wrench filtering and contact
   estimators, with examples of BB reactions and signal loss handling.
+- Simulator probes now handle fragmented replies, discard unrelated
+  transactions and respect readiness and report deadlines.
+  `Simulator.prepare_arm/2` returns an error on a failed write.
 - Nominal xArm6 kinematics, URDF export, optional collision boxes and
   firmware comparisons at three nonzero poses.
 

@@ -71,7 +71,7 @@ BB.Error.Protocol.Ufactory.ConnectionError
   port 502 commands. Handles the Modbus-TCP variant header (transaction ID u16 BE,
   protocol 0x0002 u16 BE, length u16 BE, register u8, params as little-endian fp32s).
   Includes builders for: `cmd_enable`, `cmd_set_state`, `cmd_stop`, `cmd_move_joints`,
-  `cmd_move_cartesian`, `cmd_gripper_move`, `cmd_linear_track_set_pos`,
+  `cmd_move_cartesian`, `cmd_gripper_position`, `cmd_linear_track_move`,
   `cmd_ft_sensor_enable`, `cmd_set_tcp_offset`, `cmd_set_tcp_load`,
   `cmd_set_reduced_mode`, `cmd_set_tcp_boundary`, `cmd_set_fence_on`,
   `cmd_set_collision_sensitivity`, `cmd_set_collision_rebound`,
@@ -205,6 +205,8 @@ Test files mirror the `lib/` structure:
 - `test/bb/ufactory/robots/x_arm6_test.exs` — robot definition
 - `test/bb/ufactory/hardware_test.exs` — `@tag :hardware` integration tests
 - `test/bb/ufactory/sim_test.exs` — simulation mode tests
+- `test/bb/ufactory/simulator_support_test.exs` — firmware helpers with local TCP peers
+- `test/bb/ufactory/simulator_test.exs` — separately tagged firmware matrix (`:simulator`)
 
 ## Dependencies
 

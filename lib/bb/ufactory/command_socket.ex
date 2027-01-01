@@ -60,17 +60,26 @@ defmodule BB.Ufactory.CommandSocket do
   @spec receive_response(port(), integer(), integer(), binary(), integer()) ::
           {:ok, integer(), binary()} | {:error, term()}
   def receive_response(socket, transaction, register, buffer, deadline) do
+    with {:ok, {_, status, params}, _rest} <-
+           receive_frame(socket, transaction, register, buffer, deadline),
+         do: {:ok, status, params}
+  end
+
+  @doc "Reads a matching response and retains any trailing bytes for a passive socket."
+  @spec receive_frame(port(), integer(), integer(), binary(), integer() | :infinity) ::
+          {:ok, {byte(), byte(), binary()}, binary()} | {:error, term()}
+  def receive_frame(socket, transaction, register, buffer, deadline) do
     case Protocol.parse_response(buffer) do
-      {:ok, {^register, status, params}, _rest}
+      {:ok, {^register, _, _}, _rest} = response
       when binary_part(buffer, 0, 2) == <<transaction::16>> ->
-        {:ok, status, params}
+        response
 
       {:ok, _, rest} ->
-        receive_response(socket, transaction, register, rest, deadline)
+        receive_frame(socket, transaction, register, rest, deadline)
 
       {:more} ->
         with {:ok, data} <- receive_before(socket, deadline) do
-          receive_response(socket, transaction, register, buffer <> data, deadline)
+          receive_frame(socket, transaction, register, buffer <> data, deadline)
         end
 
       {:error, reason} ->
@@ -79,7 +88,9 @@ defmodule BB.Ufactory.CommandSocket do
   end
 
   @doc "Receives bytes using the remaining time in a millisecond deadline."
-  @spec receive_before(port(), integer()) :: {:ok, binary()} | {:error, term()}
+  @spec receive_before(port(), integer() | :infinity) :: {:ok, binary()} | {:error, term()}
+  def receive_before(socket, :infinity), do: :gen_tcp.recv(socket, 0, :infinity)
+
   def receive_before(socket, deadline) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
