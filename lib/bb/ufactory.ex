@@ -46,6 +46,12 @@ defmodule BB.Ufactory do
   (`gripper:`, `linear_track:`, `controller:`) — see
   `BB.Ufactory.Robots.XArm6` for the full list.
 
+  After `BB.Safety.arm/1`, use `await_ready/3` before hardware motion.
+  Use `move_cartesian/4` to stamp Cartesian commands with the active epoch.
+  `feedback_health/2` reports the age of the joint and wrench streams.
+  Review the [BB 0.39 migration guide](documentation/tutorials/04-feedback-and-safety.md)
+  before arming. Hardware faults latch an active session by default.
+
   ## Full Robot Definition Example
 
   For a topology `use BB.Ufactory.Robots.XArm6` cannot express (renamed
@@ -148,23 +154,29 @@ defmodule BB.Ufactory do
   | `BB.Ufactory.Actuator.Cartesian` | `BB.Actuator` — Cartesian end-effector pose via `MOVE_LINE` |
   | `BB.Ufactory.Actuator.Gripper` | `BB.Actuator` — Gripper G2 position (pulse units 0–850) |
   | `BB.Ufactory.Actuator.LinearTrack` | `BB.Actuator` — linear track position in mm (RS485 proxy) |
+  | `BB.Ufactory.Sensor.JointState` | Direct estimator source for joint feedback |
+  | `BB.Ufactory.Sensor.CartesianPose` | Forwards TCP pose to a declared sensor topic |
+  | `BB.Ufactory.Sensor.Collision` | Publishes matching collision and fence faults |
+  | `BB.Ufactory.Estimator.Velocity` | Joint angular velocities or base-frame TCP twist |
+  | `BB.Ufactory.Estimator.FilteredWrench` | Time-based low-pass filter for wrench samples |
+  | `BB.Ufactory.Estimator.Contact` | Force and torque thresholds with hysteresis |
+  | `BB.Ufactory.Message.Contact` | Contact state, force and torque magnitudes |
   | `BB.Ufactory.Sensor.ForceTorque` | `BB.Sensor` — forwards report-stream F/T data, publishes `Wrench` |
-  | `BB.Ufactory.Message.ArmStatus` | State, mode, error/warning codes from the report socket |
+  | `BB.Ufactory.Message.ArmStatus` | Reported state and mode with polled error and warning codes |
   | `BB.Ufactory.Message.CartesianPose` | TCP pose (x/y/z/roll/pitch/yaw) from report socket |
   | `BB.Ufactory.Message.Wrench` | Fx/Fy/Fz/Tx/Ty/Tz from the F/T sensor |
   | `BB.Ufactory.Robots.XArm6` | Pre-built `BB` robot definition for the xArm6 |
   | `BB.Error.Protocol.Ufactory.HardwareFault` | Structured error for xArm hardware fault codes |
   | `BB.Error.Protocol.Ufactory.ConnectionError` | TCP connection failure |
-  | `BB.Error.Protocol.Ufactory.CommandRejected` | Non-zero status byte in a command response |
+  | `BB.Error.Protocol.Ufactory.CommandRejected` | Firmware error or invalid-command status for a checked write |
 
   ## Protocol Notes
 
   - **Angles on the wire are always radians.** BB also uses radians, so no conversion is needed.
   - **Mixed endianness:** u16 header fields are big-endian; fp32 payload fields are little-endian.
     The only exception is the linear track position, which is int32 big-endian.
-  - **Heartbeat:** The controller sends a bare GET_STATE request
-    (`<<0, 0, 0, 2, 0, 1, 0x0D>>`) every second on the command socket to keep
-    the connection alive.
+  - By default the controller sends a `GET_STATE` heartbeat every second.
+    `BB.Ufactory.Protocol.heartbeat/0` returns the frame before transaction stamping.
   - **Modbus-TCP variant:** The protocol identifier in the header is `0x0002` (not the standard
     Modbus `0x0000`). The developer manual is the authoritative spec.
   """

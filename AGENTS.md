@@ -41,7 +41,7 @@ The project uses `ex_check` — always prefer `mix check --no-retry` over runnin
 Controller (GenServer)
     |
     +-- command socket (port 502) — sends frames, heartbeat, polls error code (0x0F)
-    +-- report socket (port 30003) — active: true, receives pushed state at ~100Hz
+    +-- report socket (port 30003) — reader timestamps pushed state at ~100Hz
     +-- ETS table — shared state between controller and actuators
     |
     v
@@ -56,7 +56,8 @@ BB.Ufactory.Message.CartesianPose    → [:sensor, controller_name, :tcp_pose]
 BB.Ufactory.Message.ArmStatus        → [:sensor, controller_name, :arm_status] (on change)
 BB.Ufactory.Message.Wrench           → [:sensor, controller_name, :wrench] (135+ byte frames)
 
-Sensor.ForceTorque — enables F/T on init, forwards Wrench from controller pubsub
+Sensor.JointState  — lets BB estimators read the controller's joint stream directly
+Sensor.ForceTorque — enables F/T on init and arm, forwards Wrench from controller pubsub
 Sensor.Collision   — configures collision detection on init, forwards ArmStatus on fault
 
 BB.Error.Protocol.Ufactory.HardwareFault  — raised via BB.Safety.report_error
@@ -94,7 +95,10 @@ BB.Error.Protocol.Ufactory.ConnectionError
   error code polling, report socket reconnection with exponential backoff, and state
   machine pubsub. Publishes `JointState`, `CartesianPose`, `ArmStatus`, and `Wrench`
   from report data. Applies hardware configuration on init (TCP offset, payload,
-  reduced mode, workspace fence, collision settings).
+  reduced mode, workspace fence, collision settings). `ArmSession` gates motion
+  by epoch. Unsuppressed hardware errors latch an active session by default.
+  Read `documentation/tutorials/04-feedback-and-safety.md` before changing
+  fault handling or disarm behavior.
 
 - **`BB.Ufactory.Actuator.Joint`** — Writes `set_position` to ETS; controller loop
   batches all joints into a single `cmd_move_joints` frame at 100Hz. Declares
@@ -103,17 +107,24 @@ BB.Error.Protocol.Ufactory.ConnectionError
   `Hold` payloads — Stop/Hold latch the current reported position as the target.
 
 - **`BB.Ufactory.Actuator.Cartesian`** — Sends `cmd_move_cartesian` directly via
-  controller `handle_call({:send_command, frame}, ...)`. Declares the custom
+  controller `handle_call({:send_motion, epoch, frame}, ...)`. Declares the custom
   `BB.Ufactory.Message.Command.CartesianMove` payload (6-DOF pose + optional
   speed/acceleration) so pose commands flow through BB's gated pipeline; a
-  legacy `{:move_cartesian, pose}` raw cast is retired.
+  caller can use `BB.Ufactory.move_cartesian/4` to stamp the current epoch.
 
 - **`BB.Ufactory.Actuator.Gripper`** — Gripper G2 position (0–850 pulses) via register 0x7C.
 
 - **`BB.Ufactory.Actuator.LinearTrack`** — Linear track (RS485 proxied; int32 BE / 2000 = mm).
 
-- **`BB.Ufactory.Sensor.ForceTorque`** — Enables the arm's built-in F/T sensor on
-  init via `cmd_ft_sensor_enable`. Subscribes to `[:sensor, controller_name, :wrench]`
+- **`BB.Ufactory.Sensor.JointState`** — Connects nested estimators directly
+  to the controller's joint feedback without republishing positions.
+
+- **`BB.Ufactory.Estimator` modules** — `Velocity` derives joint velocity
+  or TCP twist. `FilteredWrench` smooths F/T data and `Contact` applies
+  hysteresis to force and torque magnitudes.
+
+- **`BB.Ufactory.Sensor.ForceTorque`** — Enables F/T on init and registers
+  `cmd_ft_sensor_enable` for each arm sequence. Subscribes to `[:sensor, controller_name, :wrench]`
   and re-publishes to its own sensor-scoped pubsub path. Disarms by sending
   `cmd_ft_sensor_enable(false)`.
 
@@ -139,13 +150,14 @@ BB.Error.Protocol.Ufactory.ConnectionError
   BB robot definition for the xArm6 with correct joint limits, effort values, and
   actuator wiring. Use with `use BB.Ufactory.Robots.XArm6, host: "..."` as a
   starting point; `gripper:`, `linear_track:`, and `controller:` options add
-  accessories and controller configuration.
+  accessories and controller configuration. Use `collision_geometry: :boxes`
+  for nominal link bounds and `XArm6.urdf/1` for export.
 
 - **`BB.Error.Protocol.Ufactory.HardwareFault`** — Structured exception for arm
   hardware error codes (full code table included). Raised via `BB.Safety.report_error`.
 
-- **`BB.Error.Protocol.Ufactory.CommandRejected`** — Raised when a response frame
-  carries a non-zero status byte.
+- **`BB.Error.Protocol.Ufactory.CommandRejected`** — Returned when a checked write
+  response carries error or invalid-command status bits (`0x48` mask).
 
 - **`BB.Error.Protocol.Ufactory.ConnectionError`** — Raised on TCP connect failure
   during `init/1`.
@@ -167,9 +179,9 @@ The library uses BB's:
 - All wire angles are **radians**. No degree conversion needed.
 - `fp32` fields are **little-endian**; u16 header fields are **big-endian**.
 - Linear track position is `int32` **big-endian** (exception to the fp32 LE rule).
-- Heartbeat frame: `<<0, 0, 0, 1, 0, 2, 0, 0>>` — send every 1s on command socket.
+- Heartbeat uses `GET_STATE` (`<<0, 0, 0, 2, 0, 1, 0x0D>>` before transaction stamping) every 1s by default.
 - Register 0x15 = `MOVE_LINE` (Cartesian linear). Register 0x17 = `MOVE_JOINT`.
-  Do not confuse with 0x18 (`MOVE_LINE_AA`, arc blending).
+  Register 0x18 = `MOVE_JOINTB`. Register 0x5C = `MOVE_LINE_AA`.
 
 ### Testing
 
@@ -180,6 +192,9 @@ are tagged `@tag :hardware` and excluded from `mix test` by default. Test suppor
 live in `test/support/`.
 
 Test files mirror the `lib/` structure:
+- `test/support/loopback.ex` — BB robots and local TCP peers for safety, parameter, feedback and estimator tests
+- `test/bb/ufactory/safety_test.exs` — arm epochs, fault latching, cancellation, shutdown and restart
+- `test/bb/ufactory/estimator_integration_test.exs` — BB reactions and health transitions
 - `test/bb/ufactory/controller_test.exs` — controller lifecycle, ETS, pubsub, error handling
 - `test/bb/ufactory/protocol_test.exs` — frame encoding/parsing
 - `test/bb/ufactory/report_test.exs` — report frame parsing

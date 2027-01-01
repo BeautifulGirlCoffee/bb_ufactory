@@ -27,7 +27,9 @@ def deps do
 end
 ```
 
-Mix will fetch the Beam Bots version required by your `bb_ufactory` release:
+Mix fetches the Beam Bots version required by your `bb_ufactory` release.
+The examples here use the BB 0.39 driver in this checkout. Use a path
+dependency on the checkout until a published release includes it.
 
 ```bash
 mix deps.get
@@ -78,16 +80,23 @@ defmodule MyRobot do
   use BB
   import BB.Unit
 
-  controller :xarm, {BB.Ufactory.Controller,
-    host: "192.168.1.111",
-    model: :xarm6,
-    loop_hz: 100
-  }
+  controllers do
+    controller :xarm, {BB.Ufactory.Controller,
+      host: "192.168.1.111",
+      model: :xarm6,
+      loop_hz: 100
+    }, simulation: :mock
+  end
 
   topology do
     link :base do
       joint :j1 do
         type :revolute
+        axis do
+        end
+        origin do
+          z ~u(267 millimeter)
+        end
         limit do
           lower ~u(-360 degree)
           upper ~u(360 degree)
@@ -99,6 +108,11 @@ defmodule MyRobot do
         link :link1 do
           joint :j2 do
             type :revolute
+            axis do
+            end
+            origin do
+              roll ~u(-90 degree)
+            end
             limit do
               lower ~u(-118 degree)
               upper ~u(120 degree)
@@ -110,6 +124,12 @@ defmodule MyRobot do
             link :link2 do
               joint :j3 do
                 type :revolute
+                axis do
+                end
+                origin do
+                  x ~u(53.5 millimeter)
+                  y ~u(-284.5 millimeter)
+                end
                 limit do
                   lower ~u(-225 degree)
                   upper ~u(11 degree)
@@ -121,6 +141,13 @@ defmodule MyRobot do
                 link :link3 do
                   joint :j4 do
                     type :revolute
+                    axis do
+                    end
+                    origin do
+                      x ~u(77.5 millimeter)
+                      z ~u(342.5 millimeter)
+                      roll ~u(-90 degree)
+                    end
                     limit do
                       lower ~u(-360 degree)
                       upper ~u(360 degree)
@@ -132,6 +159,11 @@ defmodule MyRobot do
                     link :link4 do
                       joint :j5 do
                         type :revolute
+                        axis do
+                        end
+                        origin do
+                          roll ~u(90 degree)
+                        end
                         limit do
                           lower ~u(-97 degree)
                           upper ~u(180 degree)
@@ -143,6 +175,13 @@ defmodule MyRobot do
                         link :link5 do
                           joint :j6 do
                             type :revolute
+                            axis do
+                            end
+                            origin do
+                              x ~u(76 millimeter)
+                              z ~u(97 millimeter)
+                              roll ~u(-90 degree)
+                            end
                             limit do
                               lower ~u(-360 degree)
                               upper ~u(360 degree)
@@ -169,6 +208,10 @@ defmodule MyRobot do
 end
 ```
 
+The local offsets above account for BB 0.39's transform order. See
+[xArm6 geometry](05-xarm6-geometry.md) before exporting the robot or
+comparing a tool pose with the flange.
+
 ## Running in Simulation
 
 Before connecting real hardware, verify the robot definition is correct by
@@ -184,19 +227,19 @@ and `BeginMotion` messages are published, but no TCP connections are opened.
 ## Arming and Moving a Joint
 
 ```elixir
-# 1. Arm the robot (enables the joint motors on hardware)
+# In the kinematic simulation started above
 :ok = BB.Safety.arm(MyRobot)
-
-# 2. Move joint 1 to 45° (in radians: π/4 ≈ 0.785 rad)
 :ok = BB.Actuator.set_position(MyRobot, :j1_motor, :math.pi() / 4)
 
-# 3. Disarm when done
+# Observe feedback and disarm when finished
 :ok = BB.Safety.disarm(MyRobot)
 ```
 
-On hardware, `BB.Safety.arm/1` sends the enable command over port 502 and the arm
-transitions from idle to ready. `BB.Safety.disarm/1` requests the configured stop
-or motor disable.
+On hardware or a firmware simulator, call `BB.Ufactory.await_ready(MyRobot)`
+after arming and before issuing motion. BB starts the arm session before
+the controller has finished sending setup frames. Check the result and
+request disarm if setup fails. Review [Feedback and safety](04-feedback-and-safety.md)
+for the new fault defaults and operator recovery.
 
 If BB reports `{:error, {:disarm_failed, failures}}`, the driver could not
 confirm disarm. Use the reported failure to diagnose the command connection

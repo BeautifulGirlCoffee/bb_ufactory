@@ -35,17 +35,18 @@ defmodule BB.Ufactory.Controller do
   ## Safety
 
   On arm transition → `:armed`, the controller runs the full xArm init
-  sequence: `cmd_clean_error` → `cmd_enable(true)` → `cmd_set_mode(0)` →
+  sequence with optional `cmd_clean_error` → `cmd_enable(true)` → `cmd_set_mode(0)` →
   `cmd_set_state(0)`. When BB Safety begins disarming it sends
-  `cmd_enable(false)` (hold) or `cmd_stop` depending on `disarm_action`.
+  `cmd_enable(false)` (motor disable for `:hold`) or `cmd_stop` depending on `disarm_action`.
 
   Ordinary command activity and pre-disarm work do not end an arm session.
-  Loss of an armed controller, prolonged loss of feedback during motion and,
+  Loss of an armed controller, prolonged loss of feedback while armed and,
   by default, unsuppressed hardware faults fence motion and latch BB in
   `:error`. Inspect the hardware before acknowledging any latch.
 
   The `disarm/1` safety callback opens a **fresh** TCP connection so it can
-  send `cmd_stop` even if the GenServer process has crashed. It never raises.
+  request the configured action even if the GenServer process has crashed.
+  It returns an error to BB if the operation cannot be confirmed.
   """
 
   use BB.Controller,
@@ -89,7 +90,7 @@ defmodule BB.Ufactory.Controller do
       disarm_action: [
         type: {:in, [:stop, :hold]},
         default: :stop,
-        doc: "Action taken when robot is disarmed: :stop clears motion, :hold holds position"
+        doc: "Use :stop to clear motion or :hold to disable the joint motors on disarm."
       ],
       tcp_offset: [
         type: :any,

@@ -20,28 +20,24 @@ defmodule BB.Ufactory.Actuator.Cartesian do
 
   The actuator declares `BB.Ufactory.Message.Command.CartesianMove` via
   `c:BB.Actuator.command_payloads/1`, so pose commands travel through BB's
-  gated command pipeline. Stamp the message with the active arm epoch before
-  sending it.
+  gated command pipeline. `BB.Ufactory.move_cartesian/4` validates the payload
+  and stamps it with the active arm epoch.
 
-      alias BB.Ufactory.Message.Command.CartesianMove
+      pose = [x: 300.0, y: 0.0, z: 400.0, roll: 3.14159, pitch: 0.0, yaw: 0.0]
+      {:ok, :accepted} = BB.Ufactory.move_cartesian(MyRobot, :cartesian, pose)
 
-      msg = BB.Message.new!(CartesianMove, :tcp,
-        x: 300.0, y: 0.0, z: 400.0, roll: 3.14159, pitch: 0.0, yaw: 0.0)
-      {:ok, epoch} = BB.Safety.epoch(MyRobot)
-      command = %{msg | arm_epoch: epoch}
-
-      # Synchronous delivery confirms actuator acceptance.
-      {:ok, :accepted} = BB.call(MyRobot, :tcp, {:command, command})
-
-      # Alternatively, send without waiting for acceptance.
-      BB.cast(MyRobot, :tcp, {:command, command, nil})
+  For asynchronous delivery use `delivery: :direct`. The returned ID
+  correlates a later `{:bb, :command_rejected, actuator, id, reason}`.
+  Acceptance does not confirm physical arrival. Stale reports prevent
+  dispatch. A Cartesian move retires earlier joint targets.
 
   - `x`, `y`, `z` — position in **millimetres**
   - `roll`, `pitch`, `yaw` — orientation in **radians**
 
   `speed` and `acceleration` default to the values configured in
   `options_schema` and can be overridden per-command in the payload.
-
+  With `position_unit: :meter` the helper converts supplied position,
+  speed and acceleration from metres, m/s and m/s² before dispatch.
   """
 
   use BB.Actuator,

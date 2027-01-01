@@ -26,7 +26,7 @@ joint index (1–6 for the xArm6).
 2. The angle is clamped to the joint's configured limits.
 3. The target angle is written into the controller's **ETS table** under the key
    for that joint.
-4. On the next 100 Hz tick (≤10 ms later), the controller reads all pending
+4. On a 100 Hz tick with fresh feedback, the controller reads all pending
    positions from ETS and sends a single `MOVE_JOINT` frame (register 0x17)
    covering all joints simultaneously.
 
@@ -47,8 +47,10 @@ smooth multi-joint motion.
 :ok = BB.Actuator.set_position(MyRobot, :j1_motor, 0.5, velocity: 0.2)
 ```
 
-Both commands are picked up in the same or adjacent loop tick and sent as one
-`MOVE_JOINT` frame. The arm executes them simultaneously.
+Commands received before the same tick share a `MOVE_JOINT` frame.
+The driver applies the tightest speed and acceleration limits of the
+active joint motor profiles. A velocity hint can further reduce the batch
+speed. Acceptance does not confirm that the arm reached its target.
 
 ### Reading joint positions back
 
@@ -57,11 +59,11 @@ for each joint on every push frame (~100 Hz) and publishes
 `BB.Message.Sensor.JointState`:
 
 ```elixir
-BB.subscribe(robot, [:sensor, :xarm, :j1])
+BB.subscribe(MyRobot, [:sensor, :xarm], message_types: [BB.Message.Sensor.JointState])
 
 receive do
-  {:bb, [:sensor, :xarm, :j1], %BB.Message{payload: js}} ->
-    IO.inspect(js.position, label: "J1 (rad)")
+  {:bb, [:sensor, :xarm], %BB.Message{payload: %{names: names, positions: positions}}} ->
+    IO.inspect(Map.new(Enum.zip(names, positions))[:j1], label: "J1 (rad)")
 end
 ```
 
@@ -72,19 +74,14 @@ end
 The Cartesian actuator lets you command the TCP pose directly without computing
 joint angles yourself. The arm's on-board IK solver handles the conversion.
 
-Declare it once at the base link level (it is not per-joint):
+The xArm6 template provides a `:cartesian` actuator by default on a
+fixed joint at the flange. Override its default rates if needed.
 
 ```elixir
-topology do
-  link :base do
-    # ... joints j1–j6 ...
-
-    actuator :cartesian, {BB.Ufactory.Actuator.Cartesian,
-      controller: :xarm,
-      speed: 100.0,         # mm/s; default: 100.0
-      acceleration: 2000.0  # mm/s²; default: 2000.0
-    }
-  end
+defmodule ToolArm do
+  use BB.Ufactory.Robots.XArm6,
+    host: "192.168.1.111",
+    cartesian: [speed: 100.0, acceleration: 2000.0]
 end
 ```
 
@@ -104,41 +101,40 @@ one wire frame, dispatched synchronously before the call returns.
 
 ### Sending a Cartesian command
 
-Read the arm epoch when sending a custom command. The actuator rejects a
-message from an earlier arming session.
+The following examples assume an armed controller with fresh feedback.
+`BB.Ufactory.move_cartesian/4` validates the command and stamps the arm
+epoch when sending it. The default units are millimetres and radians.
 
 ```elixir
-alias BB.Ufactory.Message.Command.CartesianMove
-
-# Move TCP to x=300mm, y=0mm, z=400mm, no rotation
-msg = BB.Message.new!(CartesianMove, :cartesian,
-  x: 300.0, y: 0.0, z: 400.0, roll: 0.0, pitch: 0.0, yaw: 0.0)
-{:ok, epoch} = BB.Safety.epoch(robot)
-command = %{msg | arm_epoch: epoch}
-
-# Wait for actuator acceptance or refusal.
-BB.call(robot, :cartesian, {:command, command})
-
-# Alternatively, send without waiting for acceptance.
-BB.cast(robot, :cartesian, {:command, command, nil})
+pose = [x: 300.0, y: 0.0, z: 400.0, roll: 0.0, pitch: 0.0, yaw: 0.0]
+{:ok, :accepted} = BB.Ufactory.move_cartesian(MyRobot, :cartesian, pose)
 ```
 
-Field units:
-- `x`, `y`, `z` are in **millimetres** relative to the arm base frame
-- `roll`, `pitch`, `yaw` are in **radians**
-
-### Overriding speed and acceleration per command
+Use `position_unit: :meter` to provide all three linear coordinates in metres
+and optional speed and acceleration in m/s and m/s². Orientation remains
+fixed-axis roll, pitch and yaw in radians. Omitted rates use the actuator's
+defaults in mm/s and mm/s².
 
 ```elixir
-# Slow move for a precision pick
-msg = BB.Message.new!(CartesianMove, :cartesian,
-  x: 200.0, y: 100.0, z: 250.0, roll: 0.0, pitch: 0.0, yaw: 0.0,
-  speed: 50.0,          # mm/s
-  acceleration: 500.0)  # mm/s²
+move = [x: 0.2, y: 0.1, z: 0.25, roll: 0.0, pitch: 0.0, yaw: 0.0,
+        speed: 0.05, acceleration: 0.5]
 
-{:ok, epoch} = BB.Safety.epoch(robot)
-BB.call(robot, :cartesian, {:command, %{msg | arm_epoch: epoch}})
+{:ok, id} = BB.Ufactory.move_cartesian(MyRobot, :cartesian, move,
+  position_unit: :meter, delivery: :direct)
+
+receive do
+  {:bb, :command_rejected, :cartesian, ^id, reason} ->
+    IO.inspect(reason, label: "Move refused")
+after
+  1_000 -> :no_reply_yet
+end
 ```
+
+Direct dispatch returns a correlation reference. It can also return an
+immediate error, for example on invalid input. Silence leaves acceptance
+and arrival unconfirmed. For custom transport
+code, build `BB.Ufactory.Message.Command.CartesianMove.new!/2` and set the
+envelope's `arm_epoch` to the current `BB.Safety.epoch/1` value at send time.
 
 ### Reading the current Cartesian pose
 
@@ -146,7 +142,7 @@ The controller publishes `BB.Ufactory.Message.CartesianPose` from each report
 frame. Subscribe to the TCP pose path:
 
 ```elixir
-BB.subscribe(robot, [:sensor, :xarm, :tcp_pose])
+BB.subscribe(MyRobot, [:sensor, :xarm, :tcp_pose])
 
 receive do
   {:bb, [:sensor, :xarm, :tcp_pose], %BB.Message{payload: pose}} ->
@@ -167,8 +163,10 @@ Use joint-state or device feedback to observe completion.
 `BB.Error.State.CommandPending` means the actuator did not answer by the
 deadline. The command can still reach the wire in the same arm session.
 Wait for feedback or issue an explicit stop before sending a replacement.
-A `:direct` rejection reply reports BB's authorization result. For driver
-replies, use synchronous delivery.
+With standard actuator commands use `delivery: :direct`,
+`reply_on_reject?: true` and a `command_id` reference to receive correlated
+BB and driver rejections. The reason may be any term. Use `inspect/1` when
+logging it. For synchronous Stop or Hold, request `delivery: :pubsub`.
 
 Disarm invalidates the targets and queued motion sends from that session.
 The legacy `{:move_cartesian, ...}` casts are retired. Use a
@@ -187,7 +185,10 @@ BB.Robot.State.get_all_configurations_at(state, sensor_message.monotonic_time)
 ```
 
 Joint state, TCP pose, and wrench from the same firmware frame share a host
-timestamp. The arm reports do not carry a synchronized device capture time.
+receipt timestamp. Multiple frames in one TCP chunk get consecutive
+monotonic nanoseconds in wire order so history retains every frame.
+Their shared wall time records host receipt. The protocol supplies no
+synchronized device capture time.
 History can return the last sample after a stream stops, so validate freshness
 separately. In a custom BB robot definition, declare pose and wrench as
 sensor sources so BB can resolve them during estimator wiring. Place the
@@ -217,7 +218,8 @@ topology do
 end
 ```
 
-Import `BB.Unit` for the time literals. Tune the intervals to the measured report\nrate and application. BB rejects
+Import `BB.Unit` for the time literals. Tune the intervals to the measured report
+rate and application. BB rejects
 estimator inputs stamped on other BEAM nodes. The robot DSL can also set the
 joint-history retention and interpolation gap.
 
@@ -229,38 +231,17 @@ joint-history retention and interpolation gap.
 | **IK singularities** | None — joints move directly | Arm may reject commands near singularities |
 | **Multi-joint coordination** | Batched at 100 Hz — all joints move together | Single command moves TCP; arm handles coordination |
 | **Trajectory smoothness** | Depends on your rate of ETS writes | Arm's motion planner handles interpolation |
-| **Speed/accel control** | Set in the `MOVE_JOINT` frame (via controller options) | Per-actuator and per-command override |
+| **Speed/accel control** | Joint profile limits and velocity hints | Per-actuator and per-command override |
 | **Accessories** | Works alongside gripper, track | Works alongside gripper, track |
 | **Best for** | Repeatable joint configurations, learning poses, simulation | Pick-and-place, task-space programming, reactive control |
 
 ### Mixing both approaches
 
-You can declare both actuators in the same robot and switch between them freely.
-The ETS table and the direct Cartesian path share the same controller — there is
-no conflict as long as you do not send joint and Cartesian commands simultaneously,
-since overlapping motion commands will cause the arm to reject or abort the earlier
-motion.
-
-```elixir
-topology do
-  link :base do
-    # Joint actuators for precise joint-space control
-    joint :j1 do
-      # ...
-      actuator :j1_motor, {BB.Ufactory.Actuator.Joint, joint: 1, controller: :xarm}
-      # ...
-    end
-    # ... j2–j6 ...
-
-    # Cartesian actuator for task-space commands
-    actuator :cartesian, {BB.Ufactory.Actuator.Cartesian,
-      controller: :xarm,
-      speed: 100.0,
-      acceleration: 2000.0
-    }
-  end
-end
-```
+The xArm6 template declares both actuators. A successful Cartesian send
+retires the old joint targets. A new joint command restarts joint streaming.
+Avoid overlapping commands and verify convergence before switching modes.
+For pose, velocity and contact estimates see
+[Feedback and safety](04-feedback-and-safety.md).
 
 ---
 
@@ -271,8 +252,9 @@ end
 | `Actuator.Joint` | 0x17 `MOVE_JOINT` | 10× fp32 LE: angles[7] + speed + accel + mvtime |
 | `Actuator.Cartesian` | 0x15 `MOVE_LINE` | 9× fp32 LE: pose[6] + speed + accel + mvtime |
 
-Both registers produce a response with a status byte. A non-zero status byte
-raises `BB.Error.Protocol.Ufactory.CommandRejected`.
+Both registers produce a response with a status byte. Motion dispatch
+does not wait for a firmware acknowledgement. Monitor `ArmStatus`, safety
+notifications and measured motion separately.
 
 Do not confuse register 0x15 (`MOVE_LINE`, Cartesian linear) with register 0x18
 (`MOVE_LINE_AA`, arc-blending variant). `Actuator.Cartesian` always uses 0x15.

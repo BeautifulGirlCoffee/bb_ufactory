@@ -10,7 +10,8 @@ defmodule BB.Ufactory.Actuator.Joint do
   command, the actuator clamps the angle to joint limits and writes the target
   `set_position` into the controller's ETS table. The controller's 100 Hz loop
   reads all pending `set_position` values and batches them into a single
-  `cmd_move_joints` frame.
+  `cmd_move_joints` frame. Motor profiles can narrow the factory bounds.
+  The slowest applicable speed and acceleration limits govern the batch.
 
   All command transports (`BB.Actuator.set_position/4` over pubsub, direct
   cast, synchronous call) converge on `c:BB.Actuator.handle_command/2` —
@@ -25,9 +26,11 @@ defmodule BB.Ufactory.Actuator.Joint do
     the firmware decelerates the joint and it stays put. If no report frame
     has arrived yet, the pending target is cleared instead — nothing has been
     dispatched, so clearing it cancels the motion.
-  - `Command.Hold` — same latch as `Stop`; in position mode, holding the
-    current angle actively resists external force. Refused when the current
-    position is unknown (no report frame yet).
+  - `Command.Hold` — same latch as `Stop`. If the position is unknown,
+    discard the pending target and refuse the hold.
+
+  Both braking commands discard pending targets and return an error
+  when the last measured position is stale.
 
   Per-joint "passive" stop does not exist on this hardware (motor enable is
   arm-wide), so both `Stop` and `Hold` brake at the current position. Making
@@ -42,9 +45,9 @@ defmodule BB.Ufactory.Actuator.Joint do
 
   ## ETS Write
 
-  The actuator reads the current ETS row first to preserve `current_position`
-  and `current_torque` written by the controller's report socket handler, then
-  writes only the `set_position` field.
+  The actuator checks the session epoch and updates only the target,
+  velocity and epoch fields atomically. The report handler owns position
+  and torque feedback.
 
   ## BeginMotion
 

@@ -8,7 +8,9 @@ defmodule BB.Ufactory.Actuator.LinearTrack do
 
   Controls the UFactory linear track via the xArm RS485 RTU proxy. The track
   position is expressed in **millimetres** and converted internally to the
-  hardware's native int32 encoding (`round(mm * 2000)`).
+  hardware's native int32 encoding (`round(mm * 2000)`). Set
+  `position_unit: :meter` to send commands in metres and apply motor
+  profile bounds. Stroke and configured speed remain in mm and mm/s.
 
   Unlike joint positions which are batched at 100 Hz via ETS, linear track
   commands are forwarded immediately to the controller via
@@ -37,11 +39,11 @@ defmodule BB.Ufactory.Actuator.LinearTrack do
   All transports converge on `c:BB.Actuator.handle_command/2`. Accepted
   commands:
 
-  - `Command.Position` — target position in millimetres, clamped to
-    `[0, stroke_mm]`.
+  - `Command.Position` — target in the configured units, clamped to
+    the usable stroke.
   - `Command.Stop` — reads the track's current position over RS485 and
     re-targets it, braking the carriage in place. Refused when the position
-    read fails (commanding an assumed position could move the track).
+    read fails or lies outside the configured travel limits.
 
   A synchronous caller (`BB.Actuator.set_position/4`) receives
   `{:error, reason}` when the controller cannot deliver the frames.

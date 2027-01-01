@@ -97,6 +97,7 @@ defmodule MyApp.RobotSimulatorTest do
   test "arms and executes the home motion" do
     BB.subscribe(MyApp.Robot, [:sensor, :xarm])
     assert :ok = BB.Safety.arm(MyApp.Robot)
+    assert :ok = BB.Ufactory.await_ready(MyApp.Robot)
 
     MyApp.Actions.home()
 

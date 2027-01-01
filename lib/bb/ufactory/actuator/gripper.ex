@@ -8,7 +8,10 @@ defmodule BB.Ufactory.Actuator.Gripper do
 
   Controls the UFactory Gripper G2 via the xArm RS485 RTU proxy (register
   0x7C). Position is expressed in **pulse units** (0–850, where 850 is
-  fully open), capped in `BB.Ufactory.Protocol.cmd_gripper_position/2`.
+  fully open) by default. Supply a calibrated `meters_per_pulse` for
+  position commands in metres. In calibrated mode, motor profile bounds
+  further restrict the position and speed to representable pulse values.
+  The configured speed is always in pulses per second.
 
   ## Lifecycle
 
@@ -23,8 +26,8 @@ defmodule BB.Ufactory.Actuator.Gripper do
   ## Command Interface
 
   Receives standard `%BB.Message.Actuator.Command.Position{}` commands, where
-  `position` is the target position in pulse units (0.0–850.0). Non-integer
-  values are rounded to the nearest integer. All transports converge on
+  `position` is the target in the configured units. Commands are rounded
+  to the nearest allowed pulse. All transports converge on
   `c:BB.Actuator.handle_command/2`; only `Command.Position` is declared, so
   the framework refuses other payload types before the driver sees them. A
   synchronous caller (`BB.Actuator.set_position/4`) receives `{:error, reason}`

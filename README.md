@@ -29,7 +29,8 @@ a real-time report socket (port 30003) that pushes joint state at ~100Hz.
 - **Collision detection** — Configurable sensitivity, rebound, and self-collision check; publishes collision events
 - **Linear track** — RS485-proxied linear axis position control
 - **Safety integration** — Arm is stopped/disabled automatically on disarm; `disarm/1` runs on a fresh TCP connection even if the GenServer has crashed
-- **100Hz ETS control loop** — Low-latency batched joint command dispatch
+- **BB feedback** — Joint and tool velocity, filtered wrench, contact estimates and stream health
+- **xArm6 geometry** — Nominal forward kinematics, URDF export and optional link collision boxes
 - **Push-based state** — Joint angles, Cartesian pose, and torques arrive via the report socket
 - **Hardware configuration** — TCP offset, payload, reduced mode, workspace fence configured on init
 - **Automatic reconnection** — Report socket reconnects with exponential backoff on disconnect
@@ -54,10 +55,14 @@ def deps do
 end
 ```
 
+The BB 0.39 examples below use the current source tree. Until a release
+includes these changes, use a path dependency such as
+`{:bb_ufactory, path: "../bb_ufactory"}` to try them from a sibling project.
+
 ## Requirements
 
 - UFactory xArm arm connected via Ethernet
-- Beam Bots, installed automatically with `bb_ufactory`
+- Elixir 1.20 and Beam Bots `~> 0.39.0` for this checkout
 
 ## Usage
 
@@ -75,46 +80,45 @@ defmodule MyRobot do
 end
 ```
 
-### Custom Robot Definition
+### Adding sensors
 
-For custom topologies or additional accessories, define the robot manually in your BB DSL:
+Declare sensors alongside the template. This example assumes an installed
+force/torque sensor.
 
 ```elixir
-defmodule MyRobot do
-  use BB
-
-  controllers do
-    controller :xarm, {BB.Ufactory.Controller,
-      host: "192.168.1.111",
-      model: :xarm6,
-      loop_hz: 100
-    }
-  end
-
-  topology do
-    link :base do
-      joint :j1 do
-        type :revolute
-        limit do
-          lower ~u(-360 degree)
-          upper ~u(360 degree)
-          velocity ~u(180 degree_per_second)
-        end
-        actuator :j1_motor, {BB.Ufactory.Actuator.Joint, joint: 1, controller: :xarm}
-
-        # ... links and joints j2–j6 ...
-      end
-    end
-  end
+defmodule InstrumentedArm do
+  use BB.Ufactory.Robots.XArm6, host: "192.168.1.111"
 
   sensors do
     sensor :wrench, {BB.Ufactory.Sensor.ForceTorque, controller: :xarm}
     sensor :collision, {BB.Ufactory.Sensor.Collision, controller: :xarm, sensitivity: 3}
+
+    sensor :tool_pose, {BB.Ufactory.Sensor.CartesianPose, controller: :xarm} do
+      estimator :velocity, BB.Ufactory.Estimator.Velocity
+    end
   end
 end
 ```
 
+For a custom topology, see [Getting started](documentation/tutorials/01-getting-started.md).
+For forward kinematics and collision checks, see
+[xArm6 geometry](documentation/tutorials/05-xarm6-geometry.md).
+
 ## Sending Commands
+
+**Review the [BB 0.39 migration and safety guide](documentation/tutorials/04-feedback-and-safety.md)
+before operating an arm.** The controller now latches BB in `:error` for new
+unsuppressed hardware faults by default. There is no post-clear grace period
+unless configured. A replacement controller never resumes an old arm session.
+
+For a running robot with the real driver or firmware simulator, arm once
+and wait for local setup and fresh reports. Request disarm if setup fails.
+Kinematic simulation skips the driver readiness check.
+
+```elixir
+:ok = BB.Safety.arm(MyRobot)
+:ok = BB.Ufactory.await_ready(MyRobot)
+```
 
 ### Joint-Space Motion
 
@@ -130,14 +134,15 @@ BB.Actuator.hold(MyRobot, :j1_motor, delivery: :pubsub)
 ### Cartesian Motion
 
 ```elixir
-alias BB.Ufactory.Message.Command.CartesianMove
-
-msg = BB.Message.new!(CartesianMove, :cartesian,
-  x: 300.0, y: 0.0, z: 400.0, roll: 0.0, pitch: 0.0, yaw: 0.0)
-
-{:ok, epoch} = BB.Safety.epoch(MyRobot)
-BB.call(MyRobot, :cartesian, {:command, %{msg | arm_epoch: epoch}})
+pose = [x: 300.0, y: 0.0, z: 400.0, roll: 0.0, pitch: 0.0, yaw: 0.0]
+{:ok, :accepted} = BB.Ufactory.move_cartesian(MyRobot, :cartesian, pose)
 ```
+
+The helper validates the pose and supplies the current arm epoch.
+Use `position_unit: :meter` for SI linear inputs and `delivery: :direct`
+for correlated asynchronous refusals. Check feedback for actual arrival
+and call `BB.Safety.disarm/1` when finished. See
+[Cartesian motion](documentation/tutorials/03-cartesian-motion.md).
 
 ### Subscribing to State
 
@@ -152,11 +157,15 @@ BB.subscribe(MyRobot, [:sensor, :xarm, :tcp_pose])
 BB.subscribe(MyRobot, [:sensor, :xarm, :arm_status])
 
 # F/T readings (when sensor is enabled)
-BB.subscribe(MyRobot, [:sensor, :wrench])
+BB.subscribe(InstrumentedArm, [:sensor, :wrench])
 
 # Collision events
-BB.subscribe(MyRobot, [:sensor, :collision])
+BB.subscribe(InstrumentedArm, [:sensor, :collision])
 ```
+
+`BB.Ufactory.feedback_health(MyRobot)` returns separate report and F/T
+statuses and ages. `BB.Ufactory.to_geometry/1` converts a TCP pose or wrench
+message to standard BB geometry while keeping its timestamps and frame.
 
 ## Components
 
@@ -169,10 +178,17 @@ BB.subscribe(MyRobot, [:sensor, :collision])
 | `host` | string | required | Arm IP address or hostname |
 | `port` | integer | `502` | Command socket port |
 | `report_port` | integer | `30003` | Real-time report socket port |
+| `normal_report_port` | integer | `30001` | Motor-disable readback if the command acknowledgement is missing |
 | `model` | atom | `:xarm6` | Arm model (`:xarm5`, `:xarm6`, `:xarm7`, `:lite6`, `:xarm850`) |
 | `loop_hz` | integer | `100` | Control loop frequency in Hz |
 | `heartbeat_interval_ms` | integer | `1000` | Heartbeat interval in ms |
 | `disarm_action` | atom | `:stop` | Action on disarm. `:stop` clears queued motion. `:hold` disables joint motors |
+| `report_stale_ms` | integer | `250` | Maximum report age for fresh feedback |
+| `feedback_loss_fatal_ms` | integer | `3000` | Continuous staleness while armed before a fault and restart |
+| `hardware_fault_action` | atom | `:latch` | Latch active session errors or delegate to the application with `:report` |
+| `auto_clear_errors` | boolean | `true` | Send a firmware clear at arm setup |
+| `error_report_grace_ms` | integer | `0` | Fault suppression after the automatic clear |
+| `ignore_error_codes` | list | `[]` | Codes excluded from latching and fault notifications |
 | `tcp_offset` | tuple or `nil` | `nil` | TCP offset `{x_mm, y_mm, z_mm, roll_rad, pitch_rad, yaw_rad}` |
 | `tcp_load` | tuple or `nil` | `nil` | Tool payload `{mass_kg, com_x_mm, com_y_mm, com_z_mm}` |
 | `reduced_mode` | boolean | `false` | Enable firmware reduced mode (lower speed limits + optional fence) |
@@ -195,6 +211,7 @@ BB.subscribe(MyRobot, [:sensor, :collision])
 
 | Module | Description |
 |--------|-------------|
+| `BB.Ufactory.Sensor.JointState` | Direct estimator source for the existing joint stream |
 | `BB.Ufactory.Sensor.ForceTorque` | 6-axis F/T streamed from report socket (Fx/Fy/Fz/Tx/Ty/Tz) |
 | `BB.Ufactory.Sensor.CartesianPose` | Declared TCP pose source for BB estimators |
 | `BB.Ufactory.Sensor.Collision` | Collision detection with configurable sensitivity (0–5); publishes on error codes 22, 31, 35 |
@@ -206,6 +223,7 @@ BB.subscribe(MyRobot, [:sensor, :collision])
 | `BB.Message.Sensor.JointState` | `[:sensor, controller_name]` | Joint angles + torques, every report frame |
 | `BB.Ufactory.Message.CartesianPose` | `[:sensor, controller_name, :tcp_pose]` | TCP position (mm) + orientation (rad RPY), every report frame |
 | `BB.Ufactory.Message.ArmStatus` | `[:sensor, controller_name, :arm_status]` | Arm state, mode, error/warn codes; published on change |
+| `BB.Ufactory.Message.Contact` | Contact estimator output | Force and torque magnitudes with a contact flag |
 | `BB.Ufactory.Message.Wrench` | `[:sensor, controller_name, :wrench]` | F/T reading; present only when F/T sensor is enabled |
 
 ## Protocol

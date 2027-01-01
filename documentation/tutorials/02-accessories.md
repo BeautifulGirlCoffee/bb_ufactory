@@ -40,9 +40,9 @@ defmodule MyRobot do
 end
 ```
 
-On `init`, the gripper actuator automatically sends `cmd_gripper_enable(true)` to
-the controller so the gripper is energised and ready before any position commands
-arrive.
+At startup the actuator registers the enable and speed frames. The controller
+sends them after setting the arm mode and state on each arm sequence. Use
+`BB.Ufactory.await_ready(MyRobot)` after arming the real driver.
 
 ### Commanding the Gripper
 
@@ -63,9 +63,11 @@ Positions outside 0–850 are automatically clamped by the actuator.
 ### Disarm Behaviour
 
 The gripper and linear track each register a BB disarm callback. BB waits for
-the accessory to acknowledge its disable write. An unavailable controller, a
-timeout, or an unexpected reply produces a disarm failure for that accessory.
-The arm controller verifies its own stop on a separate connection.
+the accessory to acknowledge its disable write. If the controller or command
+transport is unavailable, the driver retries that disable on a fresh socket.
+An explicit rejection or unconfirmed disable fails the callback. Motion
+commands are never retried this way. The controller verifies the arm stop
+on a separate connection.
 
 ---
 
@@ -76,6 +78,11 @@ metres. The default preserves pulse units, and the speed option stays in
 pulses per second. Track and gripper `BeginMotion` messages are estimates.
 A kinematic model that needs measured accessory position requires feedback
 for those joints.
+
+In metre mode the driver intersects BB's motor position and speed limits
+with the configured hardware range and speed. It rounds inward to
+representable steps and refuses a profile with no usable setting. The
+accessory protocol does not expose acceleration or effort limits here.
 
 ## Force/Torque Sensor
 
@@ -160,6 +167,9 @@ Use `BB.Actuator.stop(MyRobot, :track, delivery: :pubsub)` to brake the
 carriage and receive the driver result. The driver reads the current
 position over RS485 and re-targets it. If the read fails, it returns
 `{:error, %BB.Error.Protocol.Ufactory.CommandFailed{reason: :position_unknown}}`.
+A reading outside the stroke or active motor limits returns `:outside_limits`.
+The driver cannot brake in place by moving to a different position.
+A refused Stop leaves the physical motion unconfirmed.
 
 On a custom prismatic joint driven through `BB.Motion`, configure the track
 with `position_unit: :meter`. The driver converts position commands to
@@ -298,8 +308,10 @@ use BB.Ufactory.Robots.XArm6,
   ]
 ```
 
-Limits are sent before reduced mode is enabled, ensuring the firmware applies
-the correct values when it enters reduced mode.
+The driver checks the configuration before sending any register writes and
+sends speed limits before enabling reduced mode. Verify the effective
+settings on the installed controller. The driver does not read back speed
+or load settings.
 
 ### Joint Range Limits
 
@@ -332,9 +344,10 @@ use BB.Ufactory.Robots.XArm6,
   ]
 ```
 
-The firmware rejects the motion before it executes, which triggers error code 35.
-The `Sensor.Collision` module re-publishes such events if it is declared alongside
-the controller.
+The controller verifies the six integer limits by readback before enabling
+the fence. Code 35 is a reported boundary violation. `Sensor.Collision`
+forwards that status when declared. Review the default fault response in
+[Feedback and safety](04-feedback-and-safety.md).
 
 ---
 
@@ -356,7 +369,7 @@ defmodule BaristaBotRobot do
       # Workspace fence
       tcp_boundary: {-600, 600, -600, 600, 0, 900},
       fence_on: true,
-      # Reduced mode for safe co-existence with humans
+      # Example reduced-mode settings for the controller
       reduced_tcp_speed: 250.0,
       reduced_mode: true
     ]

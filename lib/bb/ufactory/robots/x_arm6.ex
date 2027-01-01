@@ -214,8 +214,8 @@ defmodule BB.Ufactory.Robots.XArm6 do
   BB robot definition for the UFactory xArm6.
 
   6-DOF serial manipulator with revolute joints J1–J6. All joints rotate about
-  their local Z axis. Joint limits and effort values are sourced from the
-  xArm Developer Manual V1.10.0 and confirmed against the URDF in `tmp/urdf/xarm6/`.
+  their local Z axis. See the [geometry guide](documentation/tutorials/05-xarm6-geometry.md)
+  for nominal link dimensions, collision bounds and export conventions.
 
   ## Joint Limits
 
