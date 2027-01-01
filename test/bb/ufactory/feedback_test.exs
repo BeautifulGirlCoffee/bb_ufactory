@@ -23,7 +23,7 @@ defmodule BB.Ufactory.FeedbackTest do
   @pose [x: 0.25, y: -0.1, z: 0.4, roll: 0.5, pitch: 0, yaw: 0]
 
   test "coalesced reports retain independent history and agree across all streams" do
-    robot = start_robot(__MODULE__.History).robot
+    %{robot: robot} = peer = start_robot(__MODULE__.History)
     pid = BB.Process.whereis(robot, :xarm)
     socket = :sys.get_state(pid).user_state.report_socket
     received = System.monotonic_time(:nanosecond) - 5_000_000
@@ -52,6 +52,7 @@ defmodule BB.Ufactory.FeedbackTest do
     for {time, angle} <- Enum.zip(times, [0.125, 0.25]) do
       assert eventually(fn -> match?({:ok, %{j1: ^angle}}, State.get_all_configurations_at(state, time)) end)
     end
+    shutdown_robot(peer)
   end
 
   test "direct Cartesian delivery returns a correlated driver refusal without feedback" do
@@ -77,6 +78,7 @@ defmodule BB.Ufactory.FeedbackTest do
     for delivery <- [:call, :direct] do
       assert {:error, %ActuatorNotRunning{}} = Ufactory.move_cartesian(robot, :missing, @pose, delivery: delivery)
     end
+    shutdown_robot(peer)
   end
 
   test "a stale brake never stages a return to the last reported position" do
@@ -96,6 +98,7 @@ defmodule BB.Ufactory.FeedbackTest do
     publish_report(robot, peer.report)
     assert :timeout = await_frame(peer.cmd, [0x17], 35)
     assert :ok = disarm_with_ack(robot, peer.listener)
+    shutdown_robot(peer)
   end
 
   test "invalid Cartesian rates or non-encodable coordinates fail before reaching the actuator" do

@@ -133,7 +133,7 @@ defmodule BB.Ufactory.Sensor.ForceTorque do
   # ── handle_info — forward Wrench from controller pubsub ─────────────────────
 
   @impl BB.Sensor
-  def handle_info({:bb, [:sensor, _, :wrench], %BB.Message{payload: %Wrench{}} = msg}, state) do
+  def handle_info({:bb, [:sensor, controller, :wrench], %BB.Message{payload: %Wrench{}} = msg}, %{controller: controller} = state) do
     BB.publish(state.bb.robot, [:sensor | state.bb.path], msg)
     {:noreply, state}
   end

@@ -175,10 +175,24 @@ defmodule BB.Ufactory do
   alias BB.Math.Vec3
   alias BB.Message
   alias BB.Message.Geometry
+  alias BB.Ufactory.FeedbackHealth
   alias BB.Ufactory.Message.CartesianPose
   alias BB.Ufactory.Message.Command.CartesianMove
   alias BB.Ufactory.Message.Wrench
   alias BB.Ufactory.Options
+
+  @doc """
+  Read the current `BB.Ufactory.FeedbackHealth` of an xArm controller.
+
+  No hardware command is sent. The controller may be unavailable during
+  startup or supervision restart.
+  """
+  @spec feedback_health(module(), atom()) :: {:ok, FeedbackHealth.t()} | {:error, term()}
+  def feedback_health(robot, controller \\ :xarm) do
+    BB.Process.call(robot, controller, :feedback_health)
+  catch
+    :exit, reason -> {:error, reason}
+  end
 
   @move_options [
     delivery: [type: {:in, [:call, :direct]}, default: :call],

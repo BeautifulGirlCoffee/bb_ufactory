@@ -5,7 +5,7 @@
 defmodule BB.Ufactory.Loopback do
   @moduledoc false
   import ExUnit.Assertions
-  import ExUnit.Callbacks, only: [start_supervised!: 1]
+  import ExUnit.Callbacks, only: [start_supervised!: 1, stop_supervised: 1]
 
   alias BB.Message
   alias BB.Message.Sensor.JointState
@@ -56,6 +56,9 @@ defmodule BB.Ufactory.Loopback do
   def arm(robot, cmd) do
     assert :ok = BB.Safety.arm(robot)
     assert {0x0C, <<0>>} = await_frame(cmd, [{0x0C, <<0>>}])
+    # The controller can still be writing accessory setup after SET_STATE.
+    assert {:ok, epoch} = BB.Safety.epoch(robot)
+    assert :sys.get_state(BB.Process.whereis(robot, :xarm)).user_state.arm_epoch == epoch
   end
 
   @spec publish_report(module(), port()) :: term()
@@ -70,6 +73,63 @@ defmodule BB.Ufactory.Loopback do
     result = BB.Safety.disarm(robot)
     :ok = Task.await(task)
     result
+  end
+
+  # Shut BB down before the test process drops its sockets. BB repeats
+  # disarm at shutdown even if the robot has been disarmed explicitly.
+  @spec shutdown_robot(map(), atom()) :: :ok
+  def shutdown_robot(peer, action \\ :stop) do
+    Process.flag(:trap_exit, true)
+    ack = Task.async(fn -> acknowledge_disarm(peer.listener, action) end)
+    assert :ok = stop_supervised(peer.robot)
+    assert :ok = Task.await(ack)
+  end
+
+  defp acknowledge_disarm(listener, :stop), do: acknowledge_stop(listener)
+
+  defp acknowledge_disarm(listener, :hold) do
+    {:ok, socket} = :gen_tcp.accept(listener, 2_000)
+    frame = Protocol.cmd_enable(0, false)
+    assert {:ok, ^frame} = :gen_tcp.recv(socket, byte_size(frame), 1_000)
+    :ok = :gen_tcp.send(socket, Protocol.build_frame(0, 0x0B, <<0>>))
+    :gen_tcp.close(socket)
+  end
+
+  @spec shutdown_with_accessories(map(), port()) :: true
+  def shutdown_with_accessories(peer, cmd) do
+    task = Task.async(fn -> acknowledge_disables(cmd, :ok) end)
+    shutdown_robot(peer)
+    Task.await(task)
+  end
+
+  @spec wire_payload(binary()) :: binary()
+  def wire_payload(<<_::56, payload::binary>>), do: payload
+
+  @spec acknowledge_disables(port(), :ok | :reject_track) :: true
+  def acknowledge_disables(socket, mode) do
+    expected = [Protocol.cmd_gripper_enable(0, false), Protocol.cmd_linear_track_enable(0, false)]
+
+    writes =
+      for _ <- 1..2 do
+        {id, 0x7C, payload} = read_register(socket, 0x7C)
+        <<host, _::binary>> = payload
+
+        echo =
+          if mode == :reject_track and host == 11,
+            do: <<11, 1, 0x90, 2>>,
+            else: binary_part(payload, 0, 7)
+
+        :ok = :gen_tcp.send(socket, Protocol.build_frame(id, 0x7C, <<0, echo::binary>>))
+        payload
+      end
+
+    assert Enum.sort(writes) == Enum.sort(Enum.map(expected, &wire_payload/1))
+  end
+
+  defp read_register(socket, register) do
+    {:ok, <<id::16, 2::16, length::16>>} = :gen_tcp.recv(socket, 6, 1000)
+    {:ok, <<actual, payload::binary>>} = :gen_tcp.recv(socket, length, 1000)
+    if actual == register, do: {id, actual, payload}, else: read_register(socket, register)
   end
 
   @spec acknowledge_stop(port()) :: :ok

@@ -55,6 +55,7 @@ defmodule BB.Ufactory.OptionsTest do
     reject(robot, :stale, 1_000, 125)
     assert user(pid).report_stale_ms == 125
     assert :ok = disarm_with_ack(robot, peer.listener)
+    shutdown_robot(peer)
   end
 
   test "changing the disarm action replaces the registered safety callback" do
@@ -75,6 +76,7 @@ defmodule BB.Ufactory.OptionsTest do
     assert {:ok, ^frame} = :gen_tcp.recv(socket, byte_size(frame), 1_000)
     :ok = :gen_tcp.send(socket, Protocol.build_frame(0, 0x0B, <<0>>))
     assert :ok = Task.await(task)
+    shutdown_robot(peer, :hold)
   end
 
   test "accessory speeds survive a controller restart and motion defaults reach the wire" do
@@ -116,10 +118,12 @@ defmodule BB.Ufactory.OptionsTest do
     assert {0x7C, ^track_speed} = await_frame(cmd, [0x7C])
     assert {0x7C, _} = await_frame(cmd, [0x7C])
     assert :ok = Task.await(task)
+
+    shutdown_with_accessories(peer, cmd)
   end
 
   test "fixed hardware bindings and firmware writes require a restart" do
-    for module <- [BB.Ufactory.Actuator.Joint, BB.Ufactory.Sensor.CartesianPose,
+    for module <- [BB.Ufactory.Actuator.Joint, BB.Ufactory.Sensor.CartesianPose, BB.Ufactory.Sensor.JointState,
       BB.Ufactory.Sensor.Collision, BB.Ufactory.Sensor.ForceTorque] do
       assert {:error, :restart_required} = module.handle_options([controller: :other], %{})
     end

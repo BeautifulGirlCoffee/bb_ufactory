@@ -55,6 +55,7 @@ defmodule BB.Ufactory.SafetyTest do
     assert {0x0C, <<4>>} = await_frame(cmd, [0x0C])
     assert {0x0C, <<4>>} = await_frame(cmd, [0x0C])
     assert :timeout = await_frame(cmd, [0x17, 0x0C, 0x0B], 50)
+    shutdown_robot(peer)
   end
 
   test "a custom pre-disarm state permits motion until a failed disarm latches error" do
@@ -86,6 +87,7 @@ defmodule BB.Ufactory.SafetyTest do
     assert Safety.state(robot) == :error
     assert {0x0C, <<4>>} = await_frame(cmd, [0x0C])
     assert :timeout = await_frame(cmd, [0x17, 0x0C], 50)
+    shutdown_robot(peer)
   end
 
   test "driver refusal is correlated on direct delivery before feedback" do
@@ -97,6 +99,7 @@ defmodule BB.Ufactory.SafetyTest do
     assert_receive {:bb, :command_rejected, :j1_motor, ^id,
                     %CommandFailed{operation: :hold, reason: :position_unknown}}, 1_000
     assert :ok = disarm_with_ack(robot, peer.listener)
+    shutdown_robot(peer)
   end
 
   test "a collision latches one epoch and rechecks a persistent fault after recovery" do
@@ -115,6 +118,7 @@ defmodule BB.Ufactory.SafetyTest do
       # Simulates operator verification on this loopback peer.
       assert :ok = Safety.force_disarm(robot)
     end
+    shutdown_robot(peer)
   end
 
   test "report-only faults and ignored codes leave the epoch intact" do
@@ -130,6 +134,7 @@ defmodule BB.Ufactory.SafetyTest do
     refute_receive {:bb, [:safety, :error], _}, 30
     assert {:ok, ^epoch} = Safety.epoch(robot)
     assert :ok = disarm_with_ack(robot, peer.listener)
+    shutdown_robot(peer)
   end
 
   for failure <- [:killed, :command_closed, :stale] do
@@ -162,16 +167,14 @@ defmodule BB.Ufactory.SafetyTest do
       assert :ok = BB.Actuator.set_position(peer.robot, :j1_motor, 0.125)
       assert {0x17, <<0.125::float-little-32, _::binary>>} = await_frame(replacement, [0x17])
       assert :ok = disarm_with_ack(peer.robot, peer.listener)
+      shutdown_robot(peer)
     end
   end
 
   test "shutdown while armed confirms the independent stop" do
-    Process.flag(:trap_exit, true)
     peer = start_robot(__MODULE__.Shutdown)
     arm(peer.robot, peer.cmd)
-    task = Task.async(fn -> acknowledge_stop(peer.listener) end)
-    assert :ok = stop_supervised(peer.robot)
-    assert :ok = Task.await(task)
+    shutdown_robot(peer)
     assert :error = Safety.epoch(peer.robot)
   end
 

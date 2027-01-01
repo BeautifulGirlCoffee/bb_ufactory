@@ -210,6 +210,7 @@ defmodule BB.Ufactory.Controller do
   alias BB.Ufactory.Accessory
   alias BB.Ufactory.ArmSession
   alias BB.Ufactory.CommandSocket
+  alias BB.Ufactory.FeedbackHealth
   alias BB.Ufactory.Message.ArmStatus
   alias BB.Ufactory.Message.CartesianPose
   alias BB.Ufactory.Message.Wrench
@@ -439,6 +440,7 @@ defmodule BB.Ufactory.Controller do
         report_reconnect_pending: false,
         move_skip_logged: false,
         last_report_at: nil,
+        last_wrench_at: nil,
         last_sample_ns: nil,
         feedback_stale_since: nil,
         feedback_stale_logged: false,
@@ -615,6 +617,7 @@ defmodule BB.Ufactory.Controller do
            | report_socket: socket,
              buffer: <<>>,
              last_report_at: nil,
+        last_wrench_at: nil,
              reconnect_attempts: 0,
              report_reconnect_pending: false
          }}
@@ -791,6 +794,10 @@ defmodule BB.Ufactory.Controller do
   end
 
   # ── handle_call: ETS table reference for actuators ──────────────────────────
+
+  def handle_call(:feedback_health, _from, state) do
+    {:reply, {:ok, FeedbackHealth.snapshot(state)}, state}
+  end
 
   def handle_call(:get_ets, _from, state) do
     {:reply, state.ets, state}
@@ -1221,7 +1228,7 @@ defmodule BB.Ufactory.Controller do
       yaw: yaw
     )
 
-    maybe_publish_wrench(report, state, timestamps)
+    state = maybe_publish_wrench(report, state, timestamps)
 
     state = maybe_report_error(report, state)
     maybe_publish_arm_status(report, state, timestamps)
@@ -1253,9 +1260,11 @@ defmodule BB.Ufactory.Controller do
       ty: ty,
       tz: tz
     )
+
+    Map.put(state, :last_wrench_at, state.last_report_at)
   end
 
-  defp maybe_publish_wrench(_report, _state, _timestamps), do: :ok
+  defp maybe_publish_wrench(_report, state, _timestamps), do: state
 
   # Publishes ArmStatus when state, mode, error_code, or warn_code changes.
   # The real-time report supplies state and mode; GET_ERROR supplies both codes.

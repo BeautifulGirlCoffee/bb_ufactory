@@ -133,9 +133,9 @@ defmodule BB.Ufactory.Sensor.Collision do
 
   @impl BB.Sensor
   def handle_info(
-        {:bb, [:sensor, _, :arm_status],
+        {:bb, [:sensor, controller, :arm_status],
          %BB.Message{payload: %ArmStatus{error_code: code}} = msg},
-        state
+        %{controller: controller} = state
       )
       when code in @collision_codes do
     BB.publish(state.bb.robot, [:sensor | state.bb.path], msg)

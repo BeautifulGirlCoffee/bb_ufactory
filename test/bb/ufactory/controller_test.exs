@@ -187,6 +187,7 @@ defmodule BB.Ufactory.ControllerTest do
       report_reconnect_pending: false,
       move_skip_logged: false,
       last_report_at: nil,
+      last_wrench_at: nil,
       last_sample_ns: nil,
       feedback_stale_since: nil,
       feedback_stale_logged: false,
