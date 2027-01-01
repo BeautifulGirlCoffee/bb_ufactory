@@ -90,14 +90,50 @@ defmodule BB.Ufactory.SafetyTest do
     shutdown_robot(peer)
   end
 
+  test "a delayed controller never replays an earlier enable across a complete disarm" do
+    %{robot: robot, cmd: cmd} = peer = start_robot(__MODULE__.Delayed)
+    controller = BB.Process.whereis(robot, :xarm)
+    :ok = :sys.suspend(controller)
+    assert :ok = Safety.arm(robot)
+    assert :ok = disarm_with_ack(robot, peer.listener)
+    assert :ok = Safety.arm(robot)
+    assert :ok = :sys.resume(controller)
+
+    assert {0x0C, <<4>>} = await_frame(cmd, [0x0B, 0x0C])
+    assert {0x0C, <<4>>} = await_frame(cmd, [0x0B, 0x0C])
+    assert {0x0B, <<8, 1>>} = await_frame(cmd, [0x0B, 0x0C])
+    assert {0x0C, <<0>>} = await_frame(cmd, [0x0B, 0x0C])
+    assert :timeout = await_frame(cmd, [0x0B, 0x0C], 30)
+    assert :ok = disarm_with_ack(robot, peer.listener)
+    shutdown_robot(peer)
+  end
+
+  test "readiness waits for current feedback and cannot cross an arm session" do
+    %{robot: robot} = peer = start_robot(__MODULE__.Readiness)
+    assert {:error, :not_armed} = BB.Ufactory.await_ready(robot)
+    arm(robot, peer.cmd)
+    assert {:error, :timeout} = BB.Ufactory.await_ready(robot, :xarm, 5)
+    waiting = Task.async(fn -> BB.Ufactory.await_ready(robot) end)
+    assert eventually(fn -> match?({:current_function, {Process, :sleep, 1}}, Process.info(waiting.pid, :current_function)) end)
+    assert :ok = disarm_with_ack(robot, peer.listener)
+    arm(robot, peer.cmd)
+    publish_report(robot, peer.report)
+    assert {:error, :arming_ended} = Task.await(waiting)
+    assert :ok = BB.Ufactory.await_ready(robot, :xarm, 0)
+    shutdown_robot(peer)
+  end
+
   test "driver refusal is correlated on direct delivery before feedback" do
     %{robot: robot} = peer = start_robot(__MODULE__.Refusal)
     arm(robot, peer.cmd)
+    assert :ok = BB.Actuator.set_position(robot, :j1_motor, 0.5)
     id = make_ref()
     assert :ok = BB.Actuator.hold(robot, :j1_motor,
       delivery: :direct, reply_on_reject?: true, command_id: id)
     assert_receive {:bb, :command_rejected, :j1_motor, ^id,
                     %CommandFailed{operation: :hold, reason: :position_unknown}}, 1_000
+    publish_report(robot, peer.report)
+    assert :timeout = await_frame(peer.cmd, [0x17], 40)
     assert :ok = disarm_with_ack(robot, peer.listener)
     shutdown_robot(peer)
   end

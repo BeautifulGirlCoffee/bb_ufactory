@@ -195,6 +195,7 @@ defmodule BB.Ufactory.ControllerTest do
       feedback_loss_fatal_ms: 3_000,
       arm_frames: [],
       arm_epoch: nil,
+      pending_arm: nil,
       blocked_epoch: nil,
       hardware_fault_action: :latch,
       tcp_offset: nil,
@@ -212,6 +213,12 @@ defmodule BB.Ufactory.ControllerTest do
     }
 
     Map.merge(base, extra)
+  end
+
+  defp deliver_arm(event, state) do
+    assert {:noreply, %{pending_arm: token} = waiting} = Controller.handle_info(event, state)
+    assert_receive {:activate_arm, ^token, @epoch} = activate
+    Controller.handle_info(activate, waiting)
   end
 
   # Starts stub TCP listeners for both cmd and report ports, calls Controller.init/1
@@ -1100,7 +1107,7 @@ defmodule BB.Ufactory.ControllerTest do
       bb_msg = {:bb, [:state_machine], msg}
 
       before = System.monotonic_time(:millisecond)
-      assert {:noreply, new_state} = Controller.handle_info(bb_msg, state)
+      assert {:noreply, new_state} = deliver_arm(bb_msg, state)
 
       assert new_state.error_report_grace_until >= before + 5_000
       assert new_state.error_report_grace_until <= before + 5_100
@@ -1116,7 +1123,7 @@ defmodule BB.Ufactory.ControllerTest do
       {:ok, msg} = Transition.new(:disarmed, from: :disarmed, to: :armed)
       bb_msg = {:bb, [:state_machine], msg}
 
-      assert {:noreply, new_state} = Controller.handle_info(bb_msg, state)
+      assert {:noreply, new_state} = deliver_arm(bb_msg, state)
       assert new_state.error_report_grace_until == nil
 
       {:ok, _data} = recv_at_least(cmd_server, 1)
@@ -1690,7 +1697,7 @@ defmodule BB.Ufactory.ControllerTest do
       {:ok, msg} = Transition.new(:disarmed, from: :disarmed, to: :armed)
 
       assert {:stop, %BB.Error.Protocol.Ufactory.ConnectionError{}, _state} =
-               Controller.handle_info({:bb, [:state_machine], msg}, state)
+               deliver_arm({:bb, [:state_machine], msg}, state)
     end
 
     test "send_command call replies with the error and stops", %{state: state} do
@@ -1861,7 +1868,7 @@ defmodule BB.Ufactory.ControllerTest do
       BB.Safety |> stub(:epoch, fn TestRobot -> {:ok, @epoch} end)
       {:ok, msg} = Transition.new(:disarmed, from: :disarmed, to: :armed)
 
-      assert {:noreply, new_state} = Controller.handle_info({:bb, [:state_machine], msg}, state)
+      assert {:noreply, new_state} = deliver_arm({:bb, [:state_machine], msg}, state)
 
       expected =
         Protocol.cmd_clean_error(0) <>
@@ -1897,7 +1904,7 @@ defmodule BB.Ufactory.ControllerTest do
       {:ok, msg} = Transition.new(:disarmed, from: :disarmed, to: :armed)
       bb_msg = {:bb, [:state_machine], msg}
 
-      assert {:noreply, new_state} = Controller.handle_info(bb_msg, state)
+      assert {:noreply, new_state} = deliver_arm(bb_msg, state)
 
       clean_frame = Protocol.cmd_clean_error(0)
       enable_frame = Protocol.cmd_enable(1, true)
@@ -1921,7 +1928,7 @@ defmodule BB.Ufactory.ControllerTest do
       {:ok, msg} = Transition.new(:disarmed, from: :disarmed, to: :armed)
       bb_msg = {:bb, [:state_machine], msg}
 
-      assert {:noreply, new_state} = Controller.handle_info(bb_msg, state)
+      assert {:noreply, new_state} = deliver_arm(bb_msg, state)
 
       enable_frame = Protocol.cmd_enable(0, true)
       mode_frame = Protocol.cmd_set_mode(1, 0)

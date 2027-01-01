@@ -175,11 +175,28 @@ defmodule BB.Ufactory do
   alias BB.Math.Vec3
   alias BB.Message
   alias BB.Message.Geometry
+  alias BB.Ufactory.ArmSession
+  alias BB.Ufactory.CommandSocket
   alias BB.Ufactory.FeedbackHealth
   alias BB.Ufactory.Message.CartesianPose
   alias BB.Ufactory.Message.Command.CartesianMove
   alias BB.Ufactory.Message.Wrench
   alias BB.Ufactory.Options
+
+  @doc """
+  Wait for the local driver to finish arm setup and have fresh feedback.
+
+  Call after `BB.Safety.arm/1` when using the real controller or firmware
+  simulator. `timeout_ms` bounds the wait, and zero checks once. A disarm
+  or re-arm ends this wait. The check sends no command and cannot confirm
+  the physical motor state or completion of a move.
+  """
+  @spec await_ready(module(), atom(), non_neg_integer()) ::
+          :ok | {:error, :not_armed | :arming_ended | :timeout}
+  def await_ready(robot, controller \\ :xarm, timeout_ms \\ 5_000)
+      when is_atom(controller) and is_integer(timeout_ms) and timeout_ms >= 0 do
+    ArmSession.await_ready(robot, controller, timeout_ms)
+  end
 
   @doc """
   Read the current `BB.Ufactory.FeedbackHealth` of an xArm controller.
@@ -189,9 +206,7 @@ defmodule BB.Ufactory do
   """
   @spec feedback_health(module(), atom()) :: {:ok, FeedbackHealth.t()} | {:error, term()}
   def feedback_health(robot, controller \\ :xarm) do
-    BB.Process.call(robot, controller, :feedback_health)
-  catch
-    :exit, reason -> {:error, reason}
+    CommandSocket.call(robot, controller, :feedback_health)
   end
 
   @move_options [

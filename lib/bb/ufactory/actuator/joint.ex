@@ -185,6 +185,9 @@ defmodule BB.Ufactory.Actuator.Joint do
         :ok
 
       :no_feedback ->
+        # A pending target must not start moving when the first report
+        # arrives after an unsuccessful Hold.
+        clear_set_position(state.ets, state.joint)
         # Log for callers that did not request a correlated rejection.
         Logger.warning(
           "[BB.Ufactory.Actuator.Joint] J#{state.joint} Hold refused: current position unknown"

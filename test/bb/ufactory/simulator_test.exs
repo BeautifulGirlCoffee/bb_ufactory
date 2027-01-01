@@ -570,6 +570,7 @@ defmodule BB.Ufactory.SimulatorTest do
       BB.subscribe(Robot, [:sensor, :xarm])
 
       assert :ok = BB.Safety.arm(Robot)
+      assert :ok = BB.Ufactory.await_ready(Robot)
       # Let the arm sequence (clean/enable/mode/state) land in the firmware.
       Process.sleep(1_000)
 
@@ -588,6 +589,7 @@ defmodule BB.Ufactory.SimulatorTest do
     test "Cartesian commands must carry the current arm epoch" do
       BB.subscribe(Robot, [:sensor, :xarm, :tcp_pose])
       assert :ok = BB.Safety.arm(Robot)
+      assert :ok = BB.Ufactory.await_ready(Robot)
 
       assert_receive {:bb, [:sensor, :xarm, :tcp_pose],
                       %BB.Message{payload: %CartesianPose{} = pose}},
@@ -616,6 +618,7 @@ defmodule BB.Ufactory.SimulatorTest do
       BB.subscribe(Robot, [:sensor, :xarm])
 
       assert :ok = BB.Safety.arm(Robot)
+      assert :ok = BB.Ufactory.await_ready(Robot)
       Process.sleep(1_000)
 
       assert_receive {:bb, _, %BB.Message{payload: %BB.Message.Sensor.JointState{} = js0}},

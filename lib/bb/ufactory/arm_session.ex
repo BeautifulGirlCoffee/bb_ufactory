@@ -48,7 +48,7 @@ defmodule BB.Ufactory.ArmSession do
   @spec close(map()) :: map()
   def close(state) do
     :ets.insert(state.ets, {:arm_epoch, nil})
-    %{state | arm_epoch: nil, error_report_grace_until: nil, feedback_stale_since: nil}
+    %{state | arm_epoch: nil, pending_arm: nil, error_report_grace_until: nil, feedback_stale_since: nil}
   end
 
   # Revoke local motion first. Never wait in the controller for Safety,
@@ -74,6 +74,43 @@ defmodule BB.Ufactory.ArmSession do
         {:error, :not_registered} -> Logger.error("Safety unavailable for #{inspect(robot)}")
       end
     end)
+  end
+
+  @spec await_ready(module(), atom(), non_neg_integer()) ::
+          :ok | {:error, :not_armed | :arming_ended | :timeout}
+  def await_ready(robot, controller, timeout) do
+    case Safety.epoch(robot) do
+      {:ok, epoch} ->
+        deadline = System.monotonic_time(:millisecond) + timeout
+        wait_for_feedback(robot, table_name(robot, controller), epoch, deadline)
+
+      :error ->
+        {:error, :not_armed}
+    end
+  end
+
+  # Read locally so an unresponsive controller cannot extend the deadline.
+  defp wait_for_feedback(robot, name, epoch, deadline) do
+    now = System.monotonic_time(:millisecond)
+    cond do
+      Safety.epoch(robot) != {:ok, epoch} -> {:error, :arming_ended}
+      ready?(name, epoch, now) -> :ok
+      now >= deadline -> {:error, :timeout}
+      true ->
+        Process.sleep(min(10, deadline - now))
+        wait_for_feedback(robot, name, epoch, deadline)
+    end
+  end
+
+  defp ready?(name, epoch, now) do
+    with {:ok, tid} <- table(name, epoch),
+         expiry when is_integer(expiry) <- :ets.lookup_element(tid, :feedback_until, 2, nil) do
+      now <= expiry
+    else
+      _ -> false
+    end
+  rescue
+    ArgumentError -> false
   end
 
   # Pin this particular table for the whole command. A concurrent controller

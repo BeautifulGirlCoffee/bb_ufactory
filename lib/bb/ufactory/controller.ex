@@ -448,6 +448,7 @@ defmodule BB.Ufactory.Controller do
         feedback_loss_fatal_ms: Keyword.get(opts, :feedback_loss_fatal_ms, 3_000),
         arm_frames: Accessory.registrations(bb.robot, controller_name),
         arm_epoch: nil,
+        pending_arm: nil,
         blocked_epoch: blocked_epoch,
         hardware_fault_action: Keyword.get(opts, :hardware_fault_action, :latch),
         auto_clear_errors: Keyword.get(opts, :auto_clear_errors, true),
@@ -671,16 +672,28 @@ defmodule BB.Ufactory.Controller do
         {:noreply, state}
 
       {:ok, epoch} ->
-        case arm_init_sequence(state, epoch) do
-          {:ok, state} -> {:noreply, ArmSession.ready(state, epoch)}
-          {:inactive, state} -> {:noreply, ArmSession.close(state)}
-          {:fatal, reason, state} -> cmd_socket_fatal(reason, %{state | arm_epoch: epoch})
-        end
+        # A transition carries no epoch. If two arm events are already
+        # queued, the first can observe the second's epoch. Defer setup
+        # past queued disarms, which invalidate this token. Recheck the
+        # epoch before every hardware write in arm_init_sequence/2.
+        token = make_ref()
+        send(self(), {:activate_arm, token, epoch})
+        {:noreply, %{state | pending_arm: token}}
 
       :error ->
         {:noreply, ArmSession.close(state)}
     end
   end
+
+  def handle_info({:activate_arm, token, epoch}, %{pending_arm: token} = state) when is_reference(token) do
+    case arm_init_sequence(%{state | pending_arm: nil}, epoch) do
+      {:ok, state} -> {:noreply, ArmSession.ready(state, epoch)}
+      {:inactive, state} -> {:noreply, ArmSession.close(state)}
+      {:fatal, reason, state} -> cmd_socket_fatal(reason, %{state | arm_epoch: epoch})
+    end
+  end
+
+  def handle_info({:activate_arm, _, _}, state), do: {:noreply, state}
 
   # Safety and Robot.Runtime share this topic. Only the safety edges
   # revoke an arm epoch. In particular a custom pre-disarm command may
