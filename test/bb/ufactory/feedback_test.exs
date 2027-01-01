@@ -58,6 +58,7 @@ defmodule BB.Ufactory.FeedbackTest do
   test "direct Cartesian delivery returns a correlated driver refusal without feedback" do
     %{robot: robot} = peer = start_robot(__MODULE__.Direct)
     arm(robot, peer.cmd)
+    BB.subscribe(robot, [:actuator])
     assert {:ok, id} = Ufactory.move_cartesian(robot, :cartesian, @pose, delivery: :direct)
     assert is_reference(id)
     assert_receive {:bb, :command_rejected, :cartesian, ^id,
@@ -69,6 +70,9 @@ defmodule BB.Ufactory.FeedbackTest do
     assert {:ok, :accepted} = Ufactory.move_cartesian(robot, :cartesian, move, position_unit: :meter)
     <<_::56, expected::binary>> = Protocol.cmd_move_cartesian(0, {250.0, -100.0, 400.0, 0.5, 0.0, 0.0}, 50.0, 500.0)
     assert {0x15, ^expected} = await_frame(peer.cmd, [0x15])
+    assert_receive {:bb, [:actuator | _], %Message{frame_id: :cartesian_mount,
+      payload: %BB.Message.Actuator.BeginMotion{target_position: distance}}}, 1_000
+    assert_in_delta distance, :math.sqrt(0.25 * 0.25 + 0.1 * 0.1 + 0.4 * 0.4), 1.0e-8
     assert :ok = disarm_with_ack(robot, peer.listener)
 
     assert {:error, %BB.Error.State.NotArmed{}} = Ufactory.move_cartesian(robot, :cartesian, @pose)

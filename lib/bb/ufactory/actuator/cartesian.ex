@@ -67,7 +67,6 @@ defmodule BB.Ufactory.Actuator.Cartesian do
 
   alias BB.Error.Protocol.Ufactory.CommandFailed
   alias BB.Message
-  alias BB.Message.Actuator.BeginMotion
   alias BB.Ufactory.Message.Command.CartesianMove
   alias BB.Ufactory.CommandSocket
   alias BB.Ufactory.Options
@@ -194,7 +193,6 @@ defmodule BB.Ufactory.Actuator.Cartesian do
   # estimate uses the speed this command was actually sent with, which may be
   # a per-command override rather than the configured default.
   defp publish_begin_motion({x, y, z, _roll, _pitch, _yaw}, speed, command_id, state) do
-    actuator_name = List.last(state.bb.path)
     {cx, cy, cz} = current_position(state)
     dx = x - cx
     dy = y - cy
@@ -212,15 +210,7 @@ defmodule BB.Ufactory.Actuator.Cartesian do
 
     fields = if command_id, do: Keyword.put(fields, :command_id, command_id), else: fields
 
-    case Message.new(BeginMotion, actuator_name, fields) do
-      {:ok, msg} ->
-        BB.publish(state.bb.robot, [:actuator | state.bb.path], msg)
-
-      {:error, reason} ->
-        Logger.warning(
-          "[BB.Ufactory.Actuator.Cartesian] Failed to build BeginMotion: #{inspect(reason)}"
-        )
-    end
+    BB.Actuator.publish_begin_motion(state.bb.robot, state.bb.path, fields)
   end
 
   defp current_position(%{ets: ets}) when not is_nil(ets) do

@@ -56,17 +56,17 @@ defmodule BB.Ufactory.Controller do
         doc: "IP address or hostname of the xArm controller"
       ],
       port: [
-        type: :pos_integer,
+        type: {:custom, BB.Ufactory.Options, :bounded_integer, [65_535]},
         default: 502,
         doc: "Command socket port (default: 502)"
       ],
       report_port: [
-        type: :pos_integer,
+        type: {:custom, BB.Ufactory.Options, :bounded_integer, [65_535]},
         default: 30_003,
         doc: "Real-time report socket port (default: 30003)"
       ],
       normal_report_port: [
-        type: :pos_integer,
+        type: {:custom, BB.Ufactory.Options, :bounded_integer, [65_535]},
         default: 30_001,
         doc:
           "Normal report port used to confirm motor disable if the command has no acknowledgement"
@@ -77,12 +77,12 @@ defmodule BB.Ufactory.Controller do
         doc: "xArm model variant"
       ],
       loop_hz: [
-        type: {:in, 1..1000},
+        type: {:custom, BB.Ufactory.Options, :bounded_integer, [1000]},
         default: 100,
         doc: "Control loop frequency in Hz (default: 100)"
       ],
       heartbeat_interval_ms: [
-        type: {:in, 1..4_294_967_295},
+        type: {:custom, BB.Ufactory.Options, :bounded_integer, [4_294_967_295]},
         default: 1000,
         doc: "Heartbeat interval in milliseconds (default: 1000)"
       ],
@@ -466,7 +466,8 @@ defmodule BB.Ufactory.Controller do
         fence_on: Keyword.get(opts, :fence_on, false)
       }
 
-      with {:ok, state} <- apply_hardware_config(state),
+      with :ok <- validate_hardware_config(state),
+           {:ok, state} <- apply_hardware_config(state),
            :ok <- :inet.setopts(cmd_socket, active: true) do
         {:ok, state}
       else
@@ -868,6 +869,14 @@ defmodule BB.Ufactory.Controller do
   # and the operator should be alerted rather than preventing the controller from
   # starting.
 
+  defp validate_hardware_config(state) do
+    case Options.hardware(state) do
+      :ok -> :ok
+      {:error, :tcp_boundary} -> CommandFailed.reply(:tcp_boundary, :invalid_limits)
+      {:error, key} -> CommandFailed.reply(key, :invalid_configuration)
+    end
+  end
+
   defp apply_hardware_config(state) do
     state =
       state
@@ -926,32 +935,24 @@ defmodule BB.Ufactory.Controller do
 
   defp configure_fence(%{tcp_boundary: nil, fence_on: false} = state), do: {:ok, state}
 
-  defp configure_fence(%{tcp_boundary: {xmin, xmax, ymin, ymax, zmin, zmax}} = state)
-       when xmin <= xmax and ymin <= ymax and zmin <= zmax do
+  defp configure_fence(%{tcp_boundary: {xmin, xmax, ymin, ymax, zmin, zmax}} = state) do
     limits = [xmax, xmin, ymax, ymin, zmax, zmin]
+    frame = Protocol.cmd_set_tcp_boundary(state.txn_id, xmin, xmax, ymin, ymax, zmin, zmax)
+    expected = for limit <- limits, into: <<>>, do: <<limit::signed-16>>
 
-    if Enum.all?(limits, &(is_integer(&1) and &1 in -32_768..32_767)) do
-      frame = Protocol.cmd_set_tcp_boundary(state.txn_id, xmin, xmax, ymin, ymax, zmin, zmax)
-      expected = for limit <- limits, into: <<>>, do: <<limit::signed-16>>
-
-      with {:ok, _, state} <- config_exchange(frame, state),
-           {:ok, response, state} <-
-             config_exchange(
-               Protocol.build_frame(state.txn_id, Registers.get_reduced_state(), <<>>),
-               state
-             ),
-           <<_mode, ^expected::binary-size(12), _::binary>> <- response do
-        enable_fence(state)
-      else
-        {:error, reason} -> {:error, reason}
-        _ -> CommandFailed.reply(:tcp_boundary, :readback_mismatch)
-      end
+    with {:ok, _, state} <- config_exchange(frame, state),
+         {:ok, response, state} <-
+           config_exchange(
+             Protocol.build_frame(state.txn_id, Registers.get_reduced_state(), <<>>),
+             state
+           ),
+         <<_mode, ^expected::binary-size(12), _::binary>> <- response do
+      enable_fence(state)
     else
-      CommandFailed.reply(:tcp_boundary, :invalid_limits)
+      {:error, reason} -> {:error, reason}
+      _ -> CommandFailed.reply(:tcp_boundary, :readback_mismatch)
     end
   end
-
-  defp configure_fence(_), do: CommandFailed.reply(:tcp_boundary, :invalid_limits)
 
   defp enable_fence(%{fence_on: false} = state), do: {:ok, state}
 

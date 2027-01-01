@@ -28,6 +28,10 @@ defmodule TestRobot do
     ]
   }
 
+  @doc "Minimal topology for BB's outbound motion helpers."
+  @spec robot() :: map()
+  def robot, do: %{actuators: %{}}
+
   @doc "Returns the xArm6 model config map (joints, limits, max_speed_rads)."
   @spec model_config() :: map()
   def model_config, do: @xarm6_model_config

@@ -47,6 +47,8 @@ defmodule BB.Ufactory.OptionsTest do
     assert user(pid).loop.label == :joint_control
 
     reject(robot, :stale, 0, 125)
+    reject(robot, :interval, 4_294_967_296, 30_000)
+    reject(robot, :hz, 1001, 50)
     reject(robot, :host, "localhost", "127.0.0.1")
     assert user(pid).cmd_socket == original.cmd_socket
     assert user(pid).report_stale_ms == 125

@@ -2111,6 +2111,24 @@ defmodule BB.Ufactory.ControllerTest do
       assert binary_part(received, offset_size, byte_size(load_frame)) == load_frame
     end
 
+    test "refuses a malformed configuration before any persistent hardware write" do
+      for {key, value} <- [
+            tcp_offset: {1, 2},
+            tcp_load: {-1.0, 0, 0, 0},
+            tcp_load: {0, nil, 0, 0},
+            reduced_joint_ranges: [{0, 1}],
+            reduced_joint_ranges: List.duplicate({1.0, -1.0}, 7),
+            reduced_joint_ranges: List.duplicate(:invalid, 7),
+            reduced_tcp_speed: 0,
+            reduced_joint_speed: 1.0e40,
+            tcp_boundary: {-1, 1, 2, 1, 0, 1},
+            tcp_boundary: {-1, 1, 0, 2, 0, 40_000}
+          ] do
+        opts = Keyword.put([tcp_offset: {0, 0, 10, 0, 0, 0}], key, value)
+        assert {:stop, %CommandFailed{operation: ^key}, <<>>} = init_for_config_test(opts)
+      end
+    end
+
     test "sends cmd_set_reduced_tcp_speed when provided" do
       received = init_for_config_test(reduced_tcp_speed: 250.0)
 

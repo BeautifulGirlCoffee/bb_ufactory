@@ -72,7 +72,6 @@ defmodule BB.Ufactory.Actuator.Joint do
   alias BB.Actuator.MotorProfile
   alias BB.Error.Protocol.Ufactory.CommandFailed
   alias BB.Message
-  alias BB.Message.Actuator.BeginMotion
   alias BB.Message.Actuator.Command
   alias BB.Ufactory.ArmSession
   alias BB.Ufactory.Options
@@ -313,27 +312,15 @@ defmodule BB.Ufactory.Actuator.Joint do
     travel_ms = round(travel / speed * 1000)
     expected_arrival = System.monotonic_time(:millisecond) + travel_ms
 
-    actuator_name = List.last(state.bb.path)
 
-    extra = if cmd.command_id, do: [command_id: cmd.command_id], else: []
+    fields = [
+      initial_position: initial * 1.0,
+      target_position: target * 1.0,
+      expected_arrival: expected_arrival,
+      command_type: :position
+    ]
 
-    case Message.new(
-           BeginMotion,
-           actuator_name,
-           [
-             initial_position: initial * 1.0,
-             target_position: target * 1.0,
-             expected_arrival: expected_arrival,
-             command_type: :position
-           ] ++ extra
-         ) do
-      {:ok, msg} ->
-        BB.publish(state.bb.robot, [:actuator | state.bb.path], msg)
-
-      {:error, reason} ->
-        Logger.warning(
-          "[BB.Ufactory.Actuator.Joint] J#{state.joint} failed to build BeginMotion: #{inspect(reason)}"
-        )
-    end
+    fields = if cmd.command_id, do: Keyword.put(fields, :command_id, cmd.command_id), else: fields
+    BB.Actuator.publish_begin_motion(state.bb.robot, state.bb.path, fields)
   end
 end

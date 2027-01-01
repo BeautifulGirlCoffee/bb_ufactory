@@ -6,9 +6,36 @@ defmodule BB.Ufactory.Accessory do
   @moduledoc false
 
   import Bitwise
+  alias BB.Actuator.MotorProfile
   alias BB.Error.Protocol.Ufactory.CommandFailed
   alias BB.Ufactory.ArmSession
   alias BB.Ufactory.CommandSocket
+
+  # BB has already applied any transmission. In SI mode project the
+  # motor profile onto whole hardware steps, rounding both limits inward
+  # and never exceeding the configured accessory speed. In native units
+  # there is no calibration against which to interpret metre limits.
+  @spec limit_motion(map(), float() | nil, pos_integer(), pos_integer()) ::
+          {:ok, map()} | {:error, :unrepresentable_motor_limits}
+  def limit_motion(state, nil, _stroke, _steps), do: {:ok, state}
+
+  def limit_motion(state, scale, stroke, steps) do
+    profile = state.options[:motor_profile] || %MotorProfile{}
+    lower = max(0.0, profile.motor_lower || 0.0)
+    upper = min(stroke * scale, profile.motor_upper || stroke * scale)
+    speed = state.speed
+    rate = min(speed * scale, profile.motor_velocity_limit || speed * scale)
+
+    with true <- lower <= upper and rate >= scale,
+         low = ceil(lower / scale * steps),
+         high = floor(upper / scale * steps),
+         true <- low <= high do
+      speed = if rate >= speed * scale, do: speed, else: floor(rate / scale)
+      {:ok, Map.merge(state, %{limits: {low / steps, high / steps}, speed: speed})}
+    else
+      false -> {:error, :unrepresentable_motor_limits}
+    end
+  end
 
   # These entries belong to the accessory process, which survives a controller
   # restart. A new controller restores them before it handles an arm transition.
