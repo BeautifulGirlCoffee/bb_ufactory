@@ -15,6 +15,7 @@ defmodule BB.Ufactory.Accessory do
   # motor profile onto whole hardware steps, rounding both limits inward
   # and never exceeding the configured accessory speed. In native units
   # there is no calibration against which to interpret metre limits.
+  @doc "Converts calibrated position and speed limits to representable accessory settings."
   @spec limit_motion(map(), float() | nil, pos_integer(), pos_integer()) ::
           {:ok, map()} | {:error, :unrepresentable_motor_limits}
   def limit_motion(state, nil, _stroke, _steps), do: {:ok, state}
@@ -52,6 +53,7 @@ defmodule BB.Ufactory.Accessory do
     :exit, reason -> {:error, reason}
   end
 
+  @doc "Updates the calling accessory's setup frames for its next arm sequence."
   @spec replace(module(), atom(), atom(), [binary()]) :: :ok | {:error, atom()}
   def replace(robot, controller, label, frames) do
     key = {__MODULE__, controller, label}
@@ -72,12 +74,18 @@ defmodule BB.Ufactory.Accessory do
 
   # Snapshot the endpoint in Safety's independent callback, so neither
   # the controller nor its ETS table has to survive until disarm.
+  @doc "Registers a disable callback with a snapshot of the controller endpoint."
   @spec register_disarm(module(), keyword()) :: :ok
   def register_disarm(module, opts) do
     bb = Keyword.fetch!(opts, :bb)
     table = ArmSession.table_name(bb.robot, Keyword.fetch!(opts, :controller))
     endpoint = ArmSession.endpoint(table)
-    BB.Safety.register(module, robot: bb.robot, path: bb.path, opts: Keyword.put(opts, :endpoint, endpoint))
+
+    BB.Safety.register(module,
+      robot: bb.robot,
+      path: bb.path,
+      opts: Keyword.put(opts, :endpoint, endpoint)
+    )
   end
 
   @doc "Disables an RS485 accessory and verifies the device’s write acknowledgement."
@@ -88,6 +96,7 @@ defmodule BB.Ufactory.Accessory do
     <<_header::binary-7, expected_echo::binary-7, _::binary>> = frame
 
     result = CommandSocket.call(bb.robot, controller, {:send_and_recv, frame})
+
     case retry_disable(result, opts[:endpoint], frame) do
       {:ok, {0x7C, status, ^expected_echo}, _} when (status &&& 0x48) == 0 -> :ok
       {:error, reason} -> CommandFailed.reply(:accessory_disarm, reason)

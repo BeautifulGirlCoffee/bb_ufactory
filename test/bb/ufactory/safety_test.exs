@@ -15,22 +15,25 @@ defmodule BB.Ufactory.SafetyTest do
   @moduletag capture_log: true
 
   test "ordinary commands, cancellation and declared disarm use distinct safety edges" do
-    extra = quote do
-      commands do
-        command :arm do
-          handler BB.Command.Arm
-          allowed_states [:disarmed]
-        end
-        command :work do
-          handler BB.Test.AsyncCommand
-          allowed_states [:idle]
-        end
-        command :disarm do
-          handler BB.Command.Disarm
-          allowed_states [:idle]
+    extra =
+      quote do
+        commands do
+          command :arm do
+            handler BB.Command.Arm
+            allowed_states [:disarmed]
+          end
+
+          command :work do
+            handler BB.Test.AsyncCommand
+            allowed_states [:idle]
+          end
+
+          command :disarm do
+            handler BB.Command.Disarm
+            allowed_states [:idle]
+          end
         end
       end
-    end
 
     %{robot: robot, cmd: cmd} = peer = start_robot(__MODULE__.Commands, [], extra)
     arm(robot, cmd)
@@ -59,19 +62,20 @@ defmodule BB.Ufactory.SafetyTest do
   end
 
   test "a custom pre-disarm state permits motion until a failed disarm latches error" do
-    extra = quote do
-      states do
-        pre_disarm_state :parking
-      end
+    extra =
+      quote do
+        states do
+          pre_disarm_state :parking
+        end
 
-      commands do
-        command :park do
-          handler BB.Test.AsyncCommand
-          allowed_states [:idle]
-          disarm true
+        commands do
+          command :park do
+            handler BB.Test.AsyncCommand
+            allowed_states [:idle]
+            disarm true
+          end
         end
       end
-    end
 
     %{robot: robot, cmd: cmd} = peer = start_robot(__MODULE__.Parking, [], extra)
     arm(robot, cmd)
@@ -114,7 +118,14 @@ defmodule BB.Ufactory.SafetyTest do
     arm(robot, peer.cmd)
     assert {:error, :timeout} = BB.Ufactory.await_ready(robot, :xarm, 5)
     waiting = Task.async(fn -> BB.Ufactory.await_ready(robot) end)
-    assert eventually(fn -> match?({:current_function, {Process, :sleep, 1}}, Process.info(waiting.pid, :current_function)) end)
+
+    assert eventually(fn ->
+             match?(
+               {:current_function, {Process, :sleep, 1}},
+               Process.info(waiting.pid, :current_function)
+             )
+           end)
+
     assert :ok = disarm_with_ack(robot, peer.listener)
     arm(robot, peer.cmd)
     publish_report(robot, peer.report)
@@ -128,10 +139,18 @@ defmodule BB.Ufactory.SafetyTest do
     arm(robot, peer.cmd)
     assert :ok = BB.Actuator.set_position(robot, :j1_motor, 0.5)
     id = make_ref()
-    assert :ok = BB.Actuator.hold(robot, :j1_motor,
-      delivery: :direct, reply_on_reject?: true, command_id: id)
+
+    assert :ok =
+             BB.Actuator.hold(robot, :j1_motor,
+               delivery: :direct,
+               reply_on_reject?: true,
+               command_id: id
+             )
+
     assert_receive {:bb, :command_rejected, :j1_motor, ^id,
-                    %CommandFailed{operation: :hold, reason: :position_unknown}}, 1_000
+                    %CommandFailed{operation: :hold, reason: :position_unknown}},
+                   1_000
+
     publish_report(robot, peer.report)
     assert :timeout = await_frame(peer.cmd, [0x17], 40)
     assert :ok = disarm_with_ack(robot, peer.listener)
@@ -145,8 +164,11 @@ defmodule BB.Ufactory.SafetyTest do
     for _ <- 1..2 do
       arm(robot, peer.cmd)
       poll(peer, 31)
+
       assert_receive {:bb, [:safety, :error],
-                      %{payload: %{path: [:xarm], error: %HardwareFault{error_code: 31}}}}, 1_000
+                      %{payload: %{path: [:xarm], error: %HardwareFault{error_code: 31}}}},
+                     1_000
+
       acknowledge_stop(peer.listener)
       assert {0x0C, <<4>>} = await_frame(peer.cmd, [0x0C])
       assert Safety.state(robot) == :error
@@ -154,19 +176,28 @@ defmodule BB.Ufactory.SafetyTest do
       # Simulates operator verification on this loopback peer.
       assert :ok = Safety.force_disarm(robot)
     end
+
     shutdown_robot(peer)
   end
 
   test "report-only faults and ignored codes leave the epoch intact" do
-    %{robot: robot} = peer = start_robot(__MODULE__.Policy,
-      controller: [hardware_fault_action: :report, ignore_error_codes: [11]])
+    %{robot: robot} =
+      peer =
+      start_robot(__MODULE__.Policy,
+        controller: [hardware_fault_action: :report, ignore_error_codes: [11]]
+      )
+
     BB.subscribe(robot, [:safety, :error])
     arm(robot, peer.cmd)
     {:ok, epoch} = Safety.epoch(robot)
     for code <- [11, 31, 31, 0, 31], do: poll(peer, code)
+
     for _ <- 1..2 do
-      assert_receive {:bb, [:safety, :error], %{payload: %{error: %HardwareFault{error_code: 31}}}}, 1_000
+      assert_receive {:bb, [:safety, :error],
+                      %{payload: %{error: %HardwareFault{error_code: 31}}}},
+                     1_000
     end
+
     refute_receive {:bb, [:safety, :error], _}, 30
     assert {:ok, ^epoch} = Safety.epoch(robot)
     assert :ok = disarm_with_ack(robot, peer.listener)
@@ -176,8 +207,11 @@ defmodule BB.Ufactory.SafetyTest do
   for failure <- [:killed, :command_closed, :stale] do
     @failure failure
     test "#{failure} latches the hardware session without enabling the replacement" do
-      peer = start_robot(Module.concat(__MODULE__, @failure),
-        controller: [report_stale_ms: 500, feedback_loss_fatal_ms: 100])
+      peer =
+        start_robot(Module.concat(__MODULE__, @failure),
+          controller: [report_stale_ms: 500, feedback_loss_fatal_ms: 100]
+        )
+
       arm(peer.robot, peer.cmd)
       {:ok, epoch} = Safety.epoch(peer.robot)
       old = BB.Process.whereis(peer.robot, :xarm)
@@ -190,7 +224,10 @@ defmodule BB.Ufactory.SafetyTest do
       replacement = confirm_one_stop(peer.robot, a, b)
       assert Safety.state(peer.robot) == :error
       assert {:error, :in_error} = Safety.arm(peer.robot)
-      assert {:error, %BB.Error.State.NotArmed{}} = BB.Actuator.set_position(peer.robot, :j1_motor, 0.5)
+
+      assert {:error, %BB.Error.State.NotArmed{}} =
+               BB.Actuator.set_position(peer.robot, :j1_motor, 0.5)
+
       assert BB.Process.whereis(peer.robot, :xarm) != old
       assert :timeout = await_frame(replacement, [0x0B, 0x17], 50)
 
@@ -216,6 +253,7 @@ defmodule BB.Ufactory.SafetyTest do
 
   defp fail_session(:killed, _, old), do: Process.exit(old, :kill)
   defp fail_session(:command_closed, peer, _), do: :gen_tcp.close(peer.cmd)
+
   defp fail_session(:stale, peer, _) do
     publish_report(peer.robot, peer.report)
     assert :ok = BB.Actuator.set_position(peer.robot, :j1_motor, 0.5)

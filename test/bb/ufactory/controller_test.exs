@@ -1524,7 +1524,7 @@ defmodule BB.Ufactory.ControllerTest do
     end
 
     test "limits the whole batch by the tightest active velocity and acceleration caps",
-        %{state: state, cmd_server: cmd_server} do
+         %{state: state, cmd_server: cmd_server} do
       for i <- 1..6, do: :ets.insert(state.ets, {i, 0.0, 0.0, 0.5, 1.0, @epoch})
       :ets.insert(state.ets, {{:rate_limits, 1}, {0.2, nil}})
       :ets.insert(state.ets, {{:rate_limits, 2}, {1.0, 0.7}})

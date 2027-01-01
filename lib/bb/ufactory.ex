@@ -232,11 +232,13 @@ defmodule BB.Ufactory do
           {:ok, :accepted | reference()} | {:error, term()}
   def move_cartesian(robot, actuator, attrs, opts \\ []) do
     with {:ok, opts} <- Spark.Options.validate(opts, @move_options),
-         {:ok, message} <- CartesianMove.new(actuator, in_millimeters(attrs, opts[:position_unit])) do
-      message = case BB.Safety.epoch(robot) do
-        {:ok, epoch} -> %{message | arm_epoch: epoch}
-        :error -> message
-      end
+         {:ok, message} <-
+           CartesianMove.new(actuator, in_millimeters(attrs, opts[:position_unit])) do
+      message =
+        case BB.Safety.epoch(robot) do
+          {:ok, epoch} -> %{message | arm_epoch: epoch}
+          :error -> message
+        end
 
       deliver(robot, actuator, message, opts[:delivery])
     end
@@ -249,7 +251,9 @@ defmodule BB.Ufactory do
       {key, value} when key in [:x, :y, :z, :speed, :acceleration] ->
         # Invalid values are refused by CartesianMove.validate/1.
         {key, if(Options.fp32?(value), do: value * 1000, else: value)}
-      field -> field
+
+      field ->
+        field
     end)
   end
 
@@ -268,12 +272,21 @@ defmodule BB.Ufactory do
     BB.call(robot, actuator, {:command, message}, 5_000)
   catch
     :exit, {:timeout, _} ->
-      {:error, CommandPending.exception(robot: robot, actuator: actuator, command: CartesianMove, timeout_ms: 5_000)}
-    :exit, {:noproc, _} -> not_running(robot, actuator)
+      {:error,
+       CommandPending.exception(
+         robot: robot,
+         actuator: actuator,
+         command: CartesianMove,
+         timeout_ms: 5_000
+       )}
+
+    :exit, {:noproc, _} ->
+      not_running(robot, actuator)
   end
 
   defp not_running(robot, actuator) do
-    {:error, ActuatorNotRunning.exception(robot: robot, actuator: actuator, command: CartesianMove)}
+    {:error,
+     ActuatorNotRunning.exception(robot: robot, actuator: actuator, command: CartesianMove)}
   end
 
   @doc """
@@ -287,12 +300,14 @@ defmodule BB.Ufactory do
   def to_geometry(%Message{payload: %CartesianPose{} = pose} = message) do
     # xArm reports translation in the base frame and fixed-axis RPY.
     # Compose T * Rz * Ry * Rx so the tool rotation never rotates its position.
-    transform = Transform.compose_all([
-      Transform.translation(Vec3.new(pose.x / 1000, pose.y / 1000, pose.z / 1000)),
-      Transform.rotation_z(pose.yaw),
-      Transform.rotation_y(pose.pitch),
-      Transform.rotation_x(pose.roll)
-    ])
+    transform =
+      Transform.compose_all([
+        Transform.translation(Vec3.new(pose.x / 1000, pose.y / 1000, pose.z / 1000)),
+        Transform.rotation_z(pose.yaw),
+        Transform.rotation_y(pose.pitch),
+        Transform.rotation_x(pose.roll)
+      ])
+
     %{message | payload: %Geometry.Pose{transform: transform}}
   end
 

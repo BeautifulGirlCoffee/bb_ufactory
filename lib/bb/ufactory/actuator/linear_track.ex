@@ -151,6 +151,7 @@ defmodule BB.Ufactory.Actuator.LinearTrack do
     # Clamp before multiplying so even an extreme metre value cannot overflow.
     {lower, upper} = limits(state)
     bounded = min(max(position, lower / state.mm_per_unit), upper / state.mm_per_unit)
+
     case apply_track_position(bounded * state.mm_per_unit, initial, message, state) do
       :ok -> {:noreply, state}
       {:error, reason} -> {:reply, CommandFailed.reply(:linear_track_move, reason), state}

@@ -201,6 +201,12 @@ defmodule BB.Ufactory.Robots.XArm6Test do
       robot = WithGeometry.robot()
       assert length(robot.links.link2.collisions) == 2
       assert [] == Collision.detect_self_collisions(robot, %{})
+      folded = %{j2: 1.8, j3: -1.0, j5: 3.0}
+
+      assert Enum.any?(Collision.detect_self_collisions(robot, folded), fn hit ->
+               Enum.sort([hit.link_a, hit.link_b]) == [:base, :link6]
+             end)
+
       obstacle = Collision.obstacle(:sphere, Vec3.new(0.207, 0.0, 0.12), 0.005)
       assert Collision.collides_with?(robot, %{}, [obstacle])
       refute Collision.collides_with?(robot, %{j1: @pi / 2}, [obstacle])
@@ -212,7 +218,7 @@ defmodule BB.Ufactory.Robots.XArm6Test do
       assert length(Regex.scan(~r/<axis xyz="0 0 1"/, xml)) == 6
       assert xml =~ ~s(xyz="0.0775 0.3425 0" rpy="-1.570796 0 0")
       assert xml =~ ~s(xyz="0.076 0.097 0" rpy="-1.570796 0 0")
-      assert xml =~ ~s(box size="0.156 0.126 0.156")
+      assert xml =~ ~s(box size="0.156 0.128 0.156")
       assert {:ok, bare} = XArm6.urdf()
       refute bare =~ "<collision"
     end

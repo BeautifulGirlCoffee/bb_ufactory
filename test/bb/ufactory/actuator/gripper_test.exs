@@ -50,10 +50,18 @@ defmodule BB.Ufactory.Actuator.GripperTest do
 
     test "calibrated limits round toward representable positions and cap the setup speed" do
       profile = %BB.Actuator.MotorProfile{
-        motor_lower: 0.01001, motor_upper: 0.04009, motor_velocity_limit: 0.01205
+        motor_lower: 0.01001,
+        motor_upper: 0.04009,
+        motor_velocity_limit: 0.01205
       }
-      opts = [bb: %{robot: TestRobot, path: [:gripper]}, controller: :xarm,
-        meters_per_pulse: 0.0001, motor_profile: profile]
+
+      opts = [
+        bb: %{robot: TestRobot, path: [:gripper]},
+        controller: :xarm,
+        meters_per_pulse: 0.0001,
+        motor_profile: profile
+      ]
+
       BB.Process
       |> expect(:call, fn TestRobot, :xarm, {:register_arm_frames, :gripper, [_, speed]} ->
         assert speed == Protocol.cmd_gripper_speed(0, 120)
@@ -67,6 +75,7 @@ defmodule BB.Ufactory.Actuator.GripperTest do
         assert frame == Protocol.cmd_gripper_position(0, 400)
         :ok
       end)
+
       BB |> stub(:publish, fn _, _, _ -> :ok end)
       assert {:ok, state} = Gripper.init(opts)
       assert {:noreply, state} = Gripper.handle_command(position_msg(-1.0), state)
@@ -75,14 +84,16 @@ defmodule BB.Ufactory.Actuator.GripperTest do
 
     test "invalid scales and limits that contain no whole pulse fail before registration" do
       opts = [bb: %{robot: TestRobot, path: [:gripper]}, controller: :xarm]
+
       for scale <- [-0.1, 0.0, 1.0e-300, 1.0e308] do
         assert {:stop, %CommandFailed{reason: :invalid_scale}} =
-          Gripper.init([meters_per_pulse: scale] ++ opts)
+                 Gripper.init([meters_per_pulse: scale] ++ opts)
       end
 
       profile = %BB.Actuator.MotorProfile{motor_lower: 0.01001, motor_upper: 0.01009}
+
       assert {:stop, %CommandFailed{reason: :unrepresentable_motor_limits}} =
-        Gripper.init([meters_per_pulse: 0.0001, motor_profile: profile] ++ opts)
+               Gripper.init([meters_per_pulse: 0.0001, motor_profile: profile] ++ opts)
     end
 
     test "stores custom speed from options" do
@@ -316,22 +327,28 @@ defmodule BB.Ufactory.Actuator.GripperTest do
       table = :ets.new(ArmSession.table_name(TestRobot, :xarm), [:named_table])
       :ets.insert(table, {:endpoint, {"127.0.0.1", port}})
       owner = self()
-      BB.Safety |> expect(:register, fn Gripper, registration ->
+
+      BB.Safety
+      |> expect(:register, fn Gripper, registration ->
         send(owner, {:disarm, registration[:opts]})
         :ok
       end)
+
       BB.Process |> expect(:call, fn _, _, {:register_arm_frames, _, _} -> :ok end)
       assert {:ok, _} = Gripper.init(bb: %{robot: TestRobot, path: [:gripper]}, controller: :xarm)
       assert_receive {:disarm, opts}
       :ets.delete(table)
       BB.Process |> expect(:call, fn _, _, _ -> exit(:noproc) end)
       frame = Protocol.cmd_gripper_enable(0, false)
-      server = Task.async(fn ->
-        {:ok, socket} = :gen_tcp.accept(listener, 1_000)
-        assert {:ok, ^frame} = :gen_tcp.recv(socket, byte_size(frame), 1_000)
-        echo = binary_part(frame, 7, 7)
-        :gen_tcp.send(socket, Protocol.build_frame(0, 0x7C, <<0, echo::binary>>))
-      end)
+
+      server =
+        Task.async(fn ->
+          {:ok, socket} = :gen_tcp.accept(listener, 1_000)
+          assert {:ok, ^frame} = :gen_tcp.recv(socket, byte_size(frame), 1_000)
+          echo = binary_part(frame, 7, 7)
+          :gen_tcp.send(socket, Protocol.build_frame(0, 0x7C, <<0, echo::binary>>))
+        end)
+
       assert :ok = Gripper.disarm(opts)
       assert :ok = Task.await(server)
     end
@@ -340,8 +357,14 @@ defmodule BB.Ufactory.Actuator.GripperTest do
       {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
       {:ok, port} = :inet.port(listener)
       BB.Process |> expect(:call, fn _, _, _ -> {:ok, {0x7C, 0x40, <<>>}, <<>>} end)
+
       assert {:error, %CommandFailed{reason: {:unconfirmed, _}}} =
-          Gripper.disarm(bb: %{robot: TestRobot}, controller: :xarm, endpoint: {"127.0.0.1", port})
+               Gripper.disarm(
+                 bb: %{robot: TestRobot},
+                 controller: :xarm,
+                 endpoint: {"127.0.0.1", port}
+               )
+
       assert {:error, :timeout} = :gen_tcp.accept(listener, 25)
     end
 

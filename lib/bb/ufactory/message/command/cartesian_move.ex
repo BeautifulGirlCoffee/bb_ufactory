@@ -83,8 +83,10 @@ defmodule BB.Ufactory.Message.Command.CartesianMove do
 
   @impl BB.Message
   def validate(move) do
-    case Enum.find([:x, :y, :z, :roll, :pitch, :yaw, :speed, :acceleration],
-           fn key -> not valid?(key, Map.fetch!(move, key)) end) do
+    case Enum.find(
+           [:x, :y, :z, :roll, :pitch, :yaw, :speed, :acceleration],
+           fn key -> not valid?(key, Map.fetch!(move, key)) end
+         ) do
       nil -> :ok
       key -> CommandFailed.reply(:cartesian_move, {:invalid_field, key})
     end

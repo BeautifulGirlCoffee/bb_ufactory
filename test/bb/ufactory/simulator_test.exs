@@ -162,8 +162,11 @@ defmodule BB.Ufactory.SimulatorTest do
     end
 
     if @model == :xarm6 do
+      alias BB.Robot.Kinematics
+      alias BB.Ufactory.Robots.XArm6
+
       test "BB and the firmware agree on flange position and orientation", %{socket: socket} do
-        robot = BB.Ufactory.Robots.XArm6.robot()
+        robot = XArm6.robot()
 
         for angles <- [
               [0.17, -0.35, -0.75, 0.41, 0.5, -0.18],
@@ -178,7 +181,7 @@ defmodule BB.Ufactory.SimulatorTest do
           pose = CartesianPose.new!(:xarm, x: x, y: y, z: z, roll: roll, pitch: pitch, yaw: yaw)
           firmware = BB.Ufactory.to_geometry(pose).payload.transform
           positions = Map.new(Enum.zip([:j1, :j2, :j3, :j4, :j5, :j6], angles))
-          model = BB.Robot.Kinematics.forward_kinematics(robot, positions, :link6)
+          model = Kinematics.forward_kinematics(robot, positions, :link6)
 
           for index <- 0..11 do
             assert_in_delta elem(model.m, index), elem(firmware.m, index), 0.001

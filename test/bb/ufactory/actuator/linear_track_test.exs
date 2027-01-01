@@ -117,8 +117,14 @@ defmodule BB.Ufactory.Actuator.LinearTrackTest do
 
     test "metre limits constrain both encoded track writes" do
       profile = %BB.Actuator.MotorProfile{motor_upper: 0.3500004, motor_velocity_limit: 0.1104}
-      opts = [bb: %{robot: TestRobot, path: [:linear_track]}, controller: :xarm,
-        position_unit: :meter, motor_profile: profile]
+
+      opts = [
+        bb: %{robot: TestRobot, path: [:linear_track]},
+        controller: :xarm,
+        position_unit: :meter,
+        motor_profile: profile
+      ]
+
       {pos, speed} = Protocol.cmd_linear_track_move(0, 350.0, 110)
 
       BB.Process
@@ -126,20 +132,29 @@ defmodule BB.Ufactory.Actuator.LinearTrackTest do
       |> expect(:call, fn TestRobot, :xarm, {:send_and_recv, _} -> track_read_response(50.0) end)
       |> expect(:call, fn TestRobot, :xarm, {:send_motion, nil, ^speed} -> :ok end)
       |> expect(:call, fn TestRobot, :xarm, {:send_motion, nil, ^pos} -> :ok end)
-      BB |> expect(:publish, fn _, _, msg ->
+
+      BB
+      |> expect(:publish, fn _, _, msg ->
         assert msg.payload.target_position == 0.35
         :ok
       end)
+
       assert {:ok, state} = LinearTrack.init(opts)
       assert {:noreply, _} = LinearTrack.handle_command(position_msg(1.0e308), state)
     end
 
     test "rejects an empty intersection with the configured stroke" do
       profile = %BB.Actuator.MotorProfile{motor_lower: 0.75}
-      opts = [bb: %{robot: TestRobot, path: [:linear_track]}, controller: :xarm,
-        position_unit: :meter, motor_profile: profile]
+
+      opts = [
+        bb: %{robot: TestRobot, path: [:linear_track]},
+        controller: :xarm,
+        position_unit: :meter,
+        motor_profile: profile
+      ]
+
       assert {:stop, %CommandFailed{reason: :unrepresentable_motor_limits}} =
-        LinearTrack.init(opts)
+               LinearTrack.init(opts)
     end
 
     test "defaults speed to 200 mm/s and stroke to 700 mm" do
@@ -399,11 +414,15 @@ defmodule BB.Ufactory.Actuator.LinearTrackTest do
 
     test "an out-of-stroke read cannot turn Stop into a move to the nearest limit" do
       state = make_state()
+
       BB.Process
       |> expect(:call, fn TestRobot, :xarm, {:send_and_recv, _} -> track_read_response(750.0) end)
+
       msg = Command.Stop.new!(:linear_track, mode: :immediate)
-      assert {:reply, {:error, %CommandFailed{operation: :linear_track_stop, reason: :outside_limits}},
-        ^state} = LinearTrack.handle_command(msg, state)
+
+      assert {:reply,
+              {:error, %CommandFailed{operation: :linear_track_stop, reason: :outside_limits}},
+              ^state} = LinearTrack.handle_command(msg, state)
     end
 
     test "refuses when the position read fails (never assumes a position)" do

@@ -67,8 +67,8 @@ defmodule BB.Ufactory.Actuator.Cartesian do
 
   alias BB.Error.Protocol.Ufactory.CommandFailed
   alias BB.Message
-  alias BB.Ufactory.Message.Command.CartesianMove
   alias BB.Ufactory.CommandSocket
+  alias BB.Ufactory.Message.Command.CartesianMove
   alias BB.Ufactory.Options
   alias BB.Ufactory.Protocol
 
@@ -168,7 +168,6 @@ defmodule BB.Ufactory.Actuator.Cartesian do
 
     speed = :erlang.float(cmd.speed || state.speed)
     accel = :erlang.float(cmd.acceleration || state.acceleration)
-
 
     frame = Protocol.cmd_move_cartesian(0, pose, speed, accel)
 

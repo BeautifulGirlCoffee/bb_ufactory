@@ -47,7 +47,9 @@ defmodule BB.Ufactory.Estimator.Contact do
 
   @impl BB.Estimator
   def handle_options(opts, _state) do
-    if BB.Safety.state(opts[:bb].robot) == :disarmed, do: init(opts), else: {:error, :disarm_required}
+    if BB.Safety.state(opts[:bb].robot) == :disarmed,
+      do: init(opts),
+      else: {:error, :disarm_required}
   end
 
   @impl BB.Estimator
@@ -64,7 +66,8 @@ defmodule BB.Ufactory.Estimator.Contact do
     active? = reached?(force, state.force, ratio) or reached?(torque, state.torque, ratio)
     output = %Contact{force_n: force, torque_nm: torque, active?: active?}
 
-    {:reply, [out: %{msg | payload: output}], %{state | active?: active?, last_ns: msg.monotonic_time}}
+    {:reply, [out: %{msg | payload: output}],
+     %{state | active?: active?, last_ns: msg.monotonic_time}}
   end
 
   def handle_input(_, state), do: {:noreply, state}

@@ -15,7 +15,9 @@ defmodule BB.Ufactory.ArmSessionTest do
   @moduletag capture_log: true
 
   test "re-arming does not replay cached, legacy, or controller-queued motion" do
-    %{listener: listener, report: report, cmd: cmd, robot: robot} = peer = start_robot(__MODULE__.Robot)
+    %{listener: listener, report: report, cmd: cmd, robot: robot} =
+      peer = start_robot(__MODULE__.Robot)
+
     arm(robot, cmd)
     {:ok, epoch} = BB.Safety.epoch(robot)
     publish_report(robot, report)
@@ -70,11 +72,12 @@ defmodule BB.Ufactory.ArmSessionTest do
     assert :ok = BB.Actuator.set_position(robot, :j1_motor, 0.5)
     assert {0x17, <<0.5::float-little-32, _::binary>>} = await_frame(cmd, [0x17])
 
-    disconnect = Task.async(fn ->
-      {:ok, socket} = :gen_tcp.accept(listener, 1_000)
-      assert {0x0C, <<4>>} = await_frame(socket, [0x0C])
-      :gen_tcp.close(socket)
-    end)
+    disconnect =
+      Task.async(fn ->
+        {:ok, socket} = :gen_tcp.accept(listener, 1_000)
+        assert {0x0C, <<4>>} = await_frame(socket, [0x0C])
+        :gen_tcp.close(socket)
+      end)
 
     assert {:error, {:disarm_failed, [{[:xarm], {:returned_error, %CommandFailed{}}}]}} =
              BB.Safety.disarm(robot)
@@ -85,7 +88,9 @@ defmodule BB.Ufactory.ArmSessionTest do
   end
 
   test "Cartesian dispatch retires earlier joint targets in the same arm session" do
-    %{listener: listener, report: report, cmd: cmd, robot: robot} = peer = start_robot(__MODULE__.Cartesian)
+    %{listener: listener, report: report, cmd: cmd, robot: robot} =
+      peer = start_robot(__MODULE__.Cartesian)
+
     arm(robot, cmd)
     publish_report(robot, report)
     assert :ok = BB.Actuator.set_position(robot, :j1_motor, 0.75)
@@ -108,7 +113,9 @@ defmodule BB.Ufactory.ArmSessionTest do
   end
 
   test "surviving accessories re-enable after controller restart and confirm their own disarm" do
-    %{listener: listener, robot: robot} = peer = start_robot(__MODULE__.Accessories, gripper: true, linear_track: true)
+    %{listener: listener, robot: robot} =
+      peer = start_robot(__MODULE__.Accessories, gripper: true, linear_track: true)
+
     gripper = BB.Process.whereis(robot, :gripper)
     track = BB.Process.whereis(robot, :track)
     :ok = GenServer.stop(BB.Process.whereis(robot, :xarm))
@@ -149,7 +156,9 @@ defmodule BB.Ufactory.ArmSessionTest do
   end
 
   test "report processing and ticks proceed while a heartbeat poll is unanswered" do
-    %{listener: listener, report: report, cmd: cmd, robot: robot} = peer = start_robot(__MODULE__.Polling)
+    %{listener: listener, report: report, cmd: cmd, robot: robot} =
+      peer = start_robot(__MODULE__.Polling)
+
     arm(robot, cmd)
     controller = BB.Process.whereis(robot, :xarm)
     send(controller, :heartbeat)
@@ -180,6 +189,7 @@ defmodule BB.Ufactory.ArmSessionTest do
 
     assert :sys.get_state(controller).user_state.last_report_at ==
              System.convert_time_unit(received, :nanosecond, :millisecond)
+
     shutdown_robot(peer)
   end
 end

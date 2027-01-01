@@ -20,12 +20,13 @@ defmodule BB.Ufactory.Estimator.Velocity do
   """
 
   import BB.Unit
+  alias BB.Unit.Option
 
   use BB.Estimator,
     options_schema: [
       max_gap_ms: [type: :pos_integer, default: 250, doc: "Maximum sample interval in ms"],
       max_rate: [
-        type: BB.Unit.Option.unit_type(compatible: :hertz, min: ~u(1 hertz)),
+        type: Option.unit_type(compatible: :hertz, min: ~u(1 hertz)),
         doc: "Optional input rate limit, e.g. ~u(50 hertz)"
       ]
     ]
@@ -38,7 +39,8 @@ defmodule BB.Ufactory.Estimator.Velocity do
   alias BB.Ufactory.Message.CartesianPose
 
   @impl BB.Estimator
-  def init(opts), do: {:ok, %{previous: nil, max_gap_ns: Keyword.get(opts, :max_gap_ms, 250) * 1_000_000}}
+  def init(opts),
+    do: {:ok, %{previous: nil, max_gap_ns: Keyword.get(opts, :max_gap_ms, 250) * 1_000_000}}
 
   @impl BB.Estimator
   def handle_options(opts, _state), do: init(opts)
@@ -51,7 +53,10 @@ defmodule BB.Ufactory.Estimator.Velocity do
     sample(msg, Ufactory.to_geometry(msg).payload.transform, state)
   end
 
-  def handle_input(%Message{payload: %JointState{names: names, positions: positions}} = msg, state)
+  def handle_input(
+        %Message{payload: %JointState{names: names, positions: positions}} = msg,
+        state
+      )
       when is_list(positions) and positions != [] and length(names) == length(positions) do
     if Enum.all?(positions, &is_number/1),
       do: sample(msg, {names, positions}, state),
@@ -69,7 +74,7 @@ defmodule BB.Ufactory.Estimator.Velocity do
       {^source, then_ns, _} when time <= then_ns ->
         {:noreply, state}
 
-      {^source, then_ns, previous} when time - then_ns in 1_000_000..state.max_gap_ns//1 ->
+      {^source, then_ns, previous} when (time - then_ns) in 1_000_000..state.max_gap_ns//1 ->
         case velocity(previous, reading, 1.0e9 / (time - then_ns)) do
           nil -> {:noreply, next}
           payload -> {:reply, [out: %{msg | payload: payload}], next}
@@ -86,7 +91,9 @@ defmodule BB.Ufactory.Estimator.Velocity do
   end
 
   defp velocity(%Transform{} = before, %Transform{} = current, rate) do
-    displacement = Vec3.subtract(Transform.get_translation(current), Transform.get_translation(before))
+    displacement =
+      Vec3.subtract(Transform.get_translation(current), Transform.get_translation(before))
+
     delta = Quaternion.multiply(orientation(current), Quaternion.inverse(orientation(before)))
     {axis, angle} = Quaternion.to_axis_angle(delta)
     angle = if angle > :math.pi(), do: angle - 2 * :math.pi(), else: angle

@@ -97,6 +97,7 @@ defmodule BB.Ufactory.Actuator.Gripper do
   end
 
   defp validate_scale(nil), do: :ok
+
   defp validate_scale(scale) do
     if Options.rate?(scale), do: :ok, else: {:error, :invalid_scale}
   end
@@ -105,12 +106,14 @@ defmodule BB.Ufactory.Actuator.Gripper do
   def handle_options(opts, state) do
     with {:ok, next} <- Options.change(opts, state, [:speed]),
          {:ok, next} <- Accessory.limit_motion(next, next.meters_per_pulse, 850, 1),
-         :ok <- Accessory.replace(state.bb.robot, state.controller, :gripper, arm_frames(next.speed)) do
+         :ok <-
+           Accessory.replace(state.bb.robot, state.controller, :gripper, arm_frames(next.speed)) do
       {:ok, next}
     end
   end
 
-  defp arm_frames(speed), do: [Protocol.cmd_gripper_enable(0, true), Protocol.cmd_gripper_speed(0, speed)]
+  defp arm_frames(speed),
+    do: [Protocol.cmd_gripper_enable(0, true), Protocol.cmd_gripper_speed(0, speed)]
 
   # ── disarm/1 — disable gripper via controller ───────────────────────────────
 

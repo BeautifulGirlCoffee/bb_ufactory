@@ -151,7 +151,11 @@ defmodule BB.Ufactory.Actuator.Joint do
   defp apply_command(message, state) do
     # Refresh the limits before the target in case the controller and its
     # table were replaced. Stop/Hold use the same profile as Position.
-    :ets.insert(state.ets, {{:rate_limits, state.joint}, {state.max_speed, state[:max_acceleration]}})
+    :ets.insert(
+      state.ets,
+      {{:rate_limits, state.joint}, {state.max_speed, state[:max_acceleration]}}
+    )
+
     dispatch(message, state)
   end
 
@@ -220,7 +224,9 @@ defmodule BB.Ufactory.Actuator.Joint do
 
     if lower <= upper and Options.rate?(speed) and (is_nil(accel) or Options.rate?(accel)) do
       BB.Safety.register(__MODULE__, robot: state.bb.robot, path: state.bb.path)
-      {:ok, Map.merge(state, %{limits: {lower, upper}, max_speed: speed, max_acceleration: accel})}
+
+      {:ok,
+       Map.merge(state, %{limits: {lower, upper}, max_speed: speed, max_acceleration: accel})}
     else
       {:stop, {:invalid_joint_limits, state.joint}}
     end
@@ -263,6 +269,7 @@ defmodule BB.Ufactory.Actuator.Joint do
     case :ets.lookup(state.ets, state.joint) do
       [{_joint, cur_pos, _cur_torq, _sp, _sv, _epoch}] when is_number(cur_pos) ->
         expiry = :ets.lookup_element(state.ets, :feedback_until, 2, nil)
+
         if is_integer(expiry) and System.monotonic_time(:millisecond) <= expiry do
           write_set_position(state.ets, state.joint, cur_pos, nil, epoch)
           :ok
@@ -311,7 +318,6 @@ defmodule BB.Ufactory.Actuator.Joint do
     speed = min(max(cmd.velocity || state.max_speed, 0.01), state.max_speed)
     travel_ms = round(travel / speed * 1000)
     expected_arrival = System.monotonic_time(:millisecond) + travel_ms
-
 
     fields = [
       initial_position: initial * 1.0,

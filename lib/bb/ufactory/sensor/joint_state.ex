@@ -45,7 +45,9 @@ defmodule BB.Ufactory.Sensor.JointState do
   end
 
   @impl BB.Estimator.Source
-  def input_event(source, {:bb, source, %Message{payload: %JointState{}} = msg}), do: {:input, msg}
+  def input_event(source, {:bb, source, %Message{payload: %JointState{}} = msg}),
+    do: {:input, msg}
+
   def input_event(_, _), do: nil
 
   @impl BB.Estimator.Source

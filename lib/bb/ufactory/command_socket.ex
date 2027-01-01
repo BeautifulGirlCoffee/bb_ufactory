@@ -9,6 +9,7 @@ defmodule BB.Ufactory.CommandSocket do
 
   # An actuator may outlive its controller. Return a driver refusal on
   # process loss instead of crashing the actuator or retrying motion.
+  @doc "Returns a driver error if the controller disappears during a call."
   @spec call(module(), atom(), term()) :: term()
   def call(robot, controller, request) do
     BB.Process.call(robot, controller, request)
@@ -19,12 +20,15 @@ defmodule BB.Ufactory.CommandSocket do
   end
 
   # Independent disarm path for an accessory whose controller is down.
+  @doc "Sends one accessory disable on a fresh connection and reads its matching reply."
   @spec exchange({String.t(), :inet.port_number()}, binary()) :: term()
   def exchange({host, port}, <<id::16, _::32, register, _::binary>> = frame) do
     opts = [:binary, active: false, send_timeout: 500, send_timeout_close: true]
+
     with {:ok, socket} <- :gen_tcp.connect(String.to_charlist(host), port, opts, 1_000) do
       try do
         deadline = System.monotonic_time(:millisecond) + 500
+
         with :ok <- :gen_tcp.send(socket, frame),
              {:ok, status, params} <- receive_response(socket, id, register, <<>>, deadline) do
           {:ok, {register, status, params}, <<>>}
@@ -35,6 +39,7 @@ defmodule BB.Ufactory.CommandSocket do
     end
   end
 
+  @doc "Reads a matching transaction and register before an absolute monotonic deadline."
   @spec receive_response(port(), integer(), integer(), binary(), integer()) ::
           {:ok, integer(), binary()} | {:error, term()}
   def receive_response(socket, transaction, register, buffer, deadline) do
@@ -56,6 +61,7 @@ defmodule BB.Ufactory.CommandSocket do
     end
   end
 
+  @doc "Receives bytes using the remaining time in a millisecond deadline."
   @spec receive_before(port(), integer()) :: {:ok, binary()} | {:error, term()}
   def receive_before(socket, deadline) do
     remaining = deadline - System.monotonic_time(:millisecond)

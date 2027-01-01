@@ -36,27 +36,30 @@ defmodule BB.Ufactory.EstimatorIntegrationTest do
   end
 
   test "real estimator sources share report times, emit standard messages and report health" do
-    extra = quote do
-      sensors do
-        sensor :joints, {BB.Ufactory.Sensor.JointState, controller: :xarm} do
-          estimator :joint_velocity, BB.Ufactory.Estimator.Velocity
-        end
+    extra =
+      quote do
+        sensors do
+          sensor :joints, {BB.Ufactory.Sensor.JointState, controller: :xarm} do
+            estimator :joint_velocity, BB.Ufactory.Estimator.Velocity
+          end
 
-        sensor :tool_pose, {BB.Ufactory.Sensor.CartesianPose, controller: :xarm} do
-          estimator :velocity, BB.Ufactory.Estimator.Velocity do
-            max_input_age ~u(100 millisecond)
-            lost_after ~u(300 millisecond)
+          sensor :tool_pose, {BB.Ufactory.Sensor.CartesianPose, controller: :xarm} do
+            estimator :velocity, BB.Ufactory.Estimator.Velocity do
+              max_input_age ~u(100 millisecond)
+              lost_after ~u(300 millisecond)
+            end
+          end
+
+          sensor :tool_wrench, {BB.Ufactory.Sensor.ForceTorque, controller: :xarm} do
+            estimator :filtered, {BB.Ufactory.Estimator.FilteredWrench, max_rate: ~u(1 hertz)}
+            estimator :contact, {BB.Ufactory.Estimator.Contact, force_threshold_n: 5.0}
           end
         end
-
-        sensor :tool_wrench, {BB.Ufactory.Sensor.ForceTorque, controller: :xarm} do
-          estimator :filtered, {BB.Ufactory.Estimator.FilteredWrench, max_rate: ~u(1 hertz)}
-          estimator :contact, {BB.Ufactory.Estimator.Contact, force_threshold_n: 5.0}
-        end
       end
-    end
 
-    %{robot: robot} = peer = start_robot(__MODULE__.Sensors, [controller: [report_stale_ms: 200]], extra)
+    %{robot: robot} =
+      peer = start_robot(__MODULE__.Sensors, [controller: [report_stale_ms: 200]], extra)
+
     observe(robot)
     assert {0xC9, <<1>>} = await_frame(peer.cmd, [0xC9])
     for topic <- [:joints, :tool_pose, :tool_wrench], do: BB.subscribe(robot, [:sensor, topic])
@@ -64,27 +67,49 @@ defmodule BB.Ufactory.EstimatorIntegrationTest do
     assert_receive {:tick, %{dt: _, skipped: _}, %{label: :joint_control, path: [:xarm]}}, 1_000
 
     assert :ok = :gen_tcp.send(peer.report, report(0.0, 100.0, -3.0))
-    assert_receive {:bb, [:sensor, :tool_wrench, :filtered], %Message{payload: %Geometry.Wrench{force: %{x: -3.0}}}}, 1_000
-    assert_receive {:bb, [:sensor, :tool_wrench, :contact], %Message{payload: %Contact{active?: false}}}, 1_000
+
+    assert_receive {:bb, [:sensor, :tool_wrench, :filtered],
+                    %Message{payload: %Geometry.Wrench{force: %{x: -3.0}}}},
+                   1_000
+
+    assert_receive {:bb, [:sensor, :tool_wrench, :contact],
+                    %Message{payload: %Contact{active?: false}}},
+                   1_000
+
     assert_receive {:bb, [:sensor, :xarm], %Message{monotonic_time: t0}}, 1_000
     Process.sleep(10)
     assert :ok = :gen_tcp.send(peer.report, report(0.125, 125.0, 6.0))
     assert_receive {:bb, [:sensor, :xarm], %Message{monotonic_time: t1}}, 1_000
-    assert_receive {:bb, [:sensor, :joints, :joint_velocity], %Message{monotonic_time: ^t1,
-      payload: %JointState{velocities: [velocity | _], positions: []}}}, 1_000
-    assert_receive {:bb, [:sensor, :tool_pose, :velocity], %Message{monotonic_time: ^t1,
-      payload: %Geometry.Twist{linear: %{x: speed}}}}, 1_000
+
+    assert_receive {:bb, [:sensor, :joints, :joint_velocity],
+                    %Message{
+                      monotonic_time: ^t1,
+                      payload: %JointState{velocities: [velocity | _], positions: []}
+                    }},
+                   1_000
+
+    assert_receive {:bb, [:sensor, :tool_pose, :velocity],
+                    %Message{monotonic_time: ^t1, payload: %Geometry.Twist{linear: %{x: speed}}}},
+                   1_000
+
     assert_in_delta velocity, 0.125e9 / (t1 - t0), 1.0e-7
     assert_in_delta speed, 0.025e9 / (t1 - t0), 1.0e-7
-    assert_receive {:bb, [:sensor, :tool_wrench, :contact], %Message{monotonic_time: ^t1,
-      payload: %Contact{force_n: 6.0, active?: true}}}, 1_000
+
+    assert_receive {:bb, [:sensor, :tool_wrench, :contact],
+                    %Message{monotonic_time: ^t1, payload: %Contact{force_n: 6.0, active?: true}}},
+                   1_000
+
     assert_receive {:dropped, _, %{estimator: :filtered, reason: :rate_limited}}, 1_000
+
     assert {:ok, %{report: :fresh, wrench: :fresh, report_age_ms: age, wrench_age_ms: age}} =
-      Ufactory.feedback_health(robot)
+             Ufactory.feedback_health(robot)
 
     stale = CartesianPose.new!(:xarm, x: 2.0, y: 1.0, z: 0.0, roll: 0.0, pitch: 0.0, yaw: 0.0)
     BB.publish(robot, [:sensor, :tool_pose], %{stale | monotonic_time: t0 - 1_000_000_000})
-    assert_receive {:transition, _, %{estimator: :velocity, to: :degraded, reason: :stale_input}}, 1_000
+
+    assert_receive {:transition, _, %{estimator: :velocity, to: :degraded, reason: :stale_input}},
+                   1_000
+
     assert_receive {:transition, _, %{estimator: :velocity, to: :lost}}, 1_000
     assert {:ok, %{report: :stale, wrench: :stale}} = Ufactory.feedback_health(robot)
     publish_report(robot, peer.report)
@@ -98,13 +123,23 @@ defmodule BB.Ufactory.EstimatorIntegrationTest do
   test "report health distinguishes missing F/T, zero load, disconnect and reconnect" do
     %{robot: robot} = peer = start_robot(__MODULE__.Reconnect)
     publish_report(robot, peer.report)
-    assert {:ok, %{report: :fresh, wrench: :unavailable, wrench_age_ms: nil}} = Ufactory.feedback_health(robot)
+
+    assert {:ok, %{report: :fresh, wrench: :unavailable, wrench_age_ms: nil}} =
+             Ufactory.feedback_health(robot)
+
     :ok = :gen_tcp.send(peer.report, report(0.0, 0.0, 0.0))
     assert_receive {:bb, [:sensor, :xarm], _}, 1_000
     assert_receive {:bb, [:sensor, :xarm, :wrench], %Message{payload: %Wrench{}}}, 1_000
     assert {:ok, %{wrench: :fresh}} = Ufactory.feedback_health(robot)
     :gen_tcp.close(peer.report)
-    assert eventually(fn -> match?({:ok, %{report: :disconnected, wrench: :disconnected}}, Ufactory.feedback_health(robot)) end)
+
+    assert eventually(fn ->
+             match?(
+               {:ok, %{report: :disconnected, wrench: :disconnected}},
+               Ufactory.feedback_health(robot)
+             )
+           end)
+
     {:ok, report} = :gen_tcp.accept(peer.reports, 2_000)
     assert {:ok, %{report: :waiting, wrench: :waiting}} = Ufactory.feedback_health(robot)
     publish_report(robot, report)
@@ -114,28 +149,36 @@ defmodule BB.Ufactory.EstimatorIntegrationTest do
   end
 
   test "typed contact threshold ignores other payloads and triggers the registered BB disarm" do
-    extra = quote do
-      parameters do
-        param :contact_n, type: :float, default: 5.0
-      end
-      sensors do
-        sensor :tool_wrench, {BB.Ufactory.Sensor.ForceTorque, controller: :xarm} do
-          estimator :contact, {BB.Ufactory.Estimator.Contact, force_threshold_n: param([:contact_n])}
+    extra =
+      quote do
+        parameters do
+          param :contact_n, type: :float, default: 5.0
+        end
+
+        sensors do
+          sensor :tool_wrench, {BB.Ufactory.Sensor.ForceTorque, controller: :xarm} do
+            estimator :contact,
+                      {BB.Ufactory.Estimator.Contact, force_threshold_n: param([:contact_n])}
+          end
+        end
+
+        controllers do
+          controller :force_limit,
+                     {BB.Controller.Threshold,
+                      topic: [:sensor, :tool_wrench, :contact],
+                      message_types: [BB.Ufactory.Message.Contact],
+                      field: :force_n,
+                      max: 10.0,
+                      action: command(:disarm)}
+        end
+
+        commands do
+          command :disarm do
+            handler BB.Command.Disarm
+            allowed_states [:idle]
+          end
         end
       end
-      controllers do
-        controller :force_limit, {BB.Controller.Threshold,
-          topic: [:sensor, :tool_wrench, :contact],
-          message_types: [BB.Ufactory.Message.Contact],
-          field: :force_n, max: 10.0, action: command(:disarm)}
-      end
-      commands do
-        command :disarm do
-          handler BB.Command.Disarm
-          allowed_states [:idle]
-        end
-      end
-    end
 
     %{robot: robot} = peer = start_robot(__MODULE__.ForceLimit, [], extra)
     BB.subscribe(robot, [:sensor, :tool_wrench, :contact])
@@ -143,9 +186,16 @@ defmodule BB.Ufactory.EstimatorIntegrationTest do
     assert :ok = Parameter.set(robot, [:contact_n], -1.0)
     assert_receive {:bb, [:param_rejected, :contact_n], _}, 1_000
     assert :ok = Parameter.set(robot, [:contact_n], 7.0)
-    assert eventually(fn -> :sys.get_state(BB.Process.whereis(robot, :contact)).user_state.force == 7.0 end)
+
+    assert eventually(fn ->
+             :sys.get_state(BB.Process.whereis(robot, :contact)).user_state.force == 7.0
+           end)
+
     :ok = :gen_tcp.send(peer.report, report(0.0, 10.0, 6.0))
-    assert_receive {:bb, [:sensor, :tool_wrench, :contact], %{payload: %Contact{active?: false}}}, 1_000
+
+    assert_receive {:bb, [:sensor, :tool_wrench, :contact], %{payload: %Contact{active?: false}}},
+                   1_000
+
     arm(robot, peer.cmd)
     assert :ok = Parameter.set(robot, [:contact_n], 30.0)
     assert_receive {:bb, [:param_rejected, :contact_n], _}, 1_000
@@ -154,7 +204,10 @@ defmodule BB.Ufactory.EstimatorIntegrationTest do
     other = Wrench.new!(:xarm, fx: 99.0, fy: 0.0, fz: 0.0, tx: 0.0, ty: 0.0, tz: 0.0)
     BB.publish(robot, [:sensor, :tool_wrench, :contact], other)
     :ok = :gen_tcp.send(peer.report, report(0.0, 10.0, 8.0))
-    assert_receive {:bb, [:sensor, :tool_wrench, :contact], %{payload: %Contact{active?: true}}}, 1_000
+
+    assert_receive {:bb, [:sensor, :tool_wrench, :contact], %{payload: %Contact{active?: true}}},
+                   1_000
+
     assert Safety.state(robot) == :armed
     :ok = :gen_tcp.send(peer.report, report(0.0, 10.0, -11.0))
     assert :ok = acknowledge_stop(peer.listener)
@@ -164,22 +217,24 @@ defmodule BB.Ufactory.EstimatorIntegrationTest do
   end
 
   test "an optional F/T stream can disarm on loss while joint reports remain available" do
-    extra = quote do
-      sensors do
-        sensor :tool_wrench, {BB.Ufactory.Sensor.ForceTorque, controller: :xarm} do
-          estimator :contact, {BB.Ufactory.Estimator.Contact, torque_threshold_nm: 2.0} do
-            lost_after ~u(300 millisecond)
-            on_lost :disarm
+    extra =
+      quote do
+        sensors do
+          sensor :tool_wrench, {BB.Ufactory.Sensor.ForceTorque, controller: :xarm} do
+            estimator :contact, {BB.Ufactory.Estimator.Contact, torque_threshold_nm: 2.0} do
+              lost_after ~u(300 millisecond)
+              on_lost :disarm
+            end
+          end
+        end
+
+        commands do
+          command :disarm do
+            handler BB.Command.Disarm
+            allowed_states [:idle]
           end
         end
       end
-      commands do
-        command :disarm do
-          handler BB.Command.Disarm
-          allowed_states [:idle]
-        end
-      end
-    end
 
     %{robot: robot} = peer = start_robot(__MODULE__.WrenchLoss, [], extra)
     observe(robot)
@@ -187,7 +242,10 @@ defmodule BB.Ufactory.EstimatorIntegrationTest do
     arm(robot, peer.cmd)
     :ok = :gen_tcp.send(peer.report, report(0.0, 0.0, 0.0))
     assert_receive {:bb, [:sensor, :xarm], _}, 1_000
-    assert_receive {:bb, [:sensor, :tool_wrench, :contact], %{payload: %Contact{active?: false}}}, 1_000
+
+    assert_receive {:bb, [:sensor, :tool_wrench, :contact], %{payload: %Contact{active?: false}}},
+                   1_000
+
     publish_report(robot, peer.report)
     assert_receive {:transition, _, %{estimator: :contact, to: :lost}}, 1_000
     assert :ok = acknowledge_stop(peer.listener)
@@ -197,27 +255,41 @@ defmodule BB.Ufactory.EstimatorIntegrationTest do
   end
 
   test "application-owned policy can react to selected typed hardware faults" do
-    extra = quote do
-      controllers do
-        controller :contact_watch, {BB.Controller.PatternMatch,
-          topic: [:safety, :error],
-          message_types: [BB.Safety.HardwareError],
-          match: fn msg ->
-            match?(%BB.Safety.HardwareError{path: [:xarm],
-              error: %BB.Error.Protocol.Ufactory.HardwareFault{error_code: 31}}, msg.payload)
-          end,
-          action: command(:disarm)}
-      end
-      commands do
-        command :disarm do
-          handler BB.Command.Disarm
-          allowed_states [:idle]
+    extra =
+      quote do
+        controllers do
+          controller :contact_watch,
+                     {BB.Controller.PatternMatch,
+                      topic: [:safety, :error],
+                      message_types: [BB.Safety.HardwareError],
+                      match: fn msg ->
+                        match?(
+                          %BB.Safety.HardwareError{
+                            path: [:xarm],
+                            error: %BB.Error.Protocol.Ufactory.HardwareFault{error_code: 31}
+                          },
+                          msg.payload
+                        )
+                      end,
+                      action: command(:disarm)}
+        end
+
+        commands do
+          command :disarm do
+            handler BB.Command.Disarm
+            allowed_states [:idle]
+          end
         end
       end
-    end
 
-    %{robot: robot} = peer = start_robot(__MODULE__.SelectedFaults,
-      [controller: [hardware_fault_action: :report]], extra)
+    %{robot: robot} =
+      peer =
+      start_robot(
+        __MODULE__.SelectedFaults,
+        [controller: [hardware_fault_action: :report]],
+        extra
+      )
+
     BB.subscribe(robot, [:safety, :error])
     arm(robot, peer.cmd)
     poll(peer, 11)

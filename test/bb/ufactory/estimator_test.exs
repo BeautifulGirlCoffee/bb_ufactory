@@ -15,15 +15,15 @@ defmodule BB.Ufactory.EstimatorTest do
   alias BB.Ufactory.Message.{CartesianPose, Wrench}
 
   defp pose(ms, x, yaw) do
-    Message.new!(CartesianPose, :xarm,
-      [x: x, y: 0.0, z: 0.0, roll: 0.0, pitch: 0.0, yaw: yaw],
-      monotonic_time: ms * 1_000_000)
+    Message.new!(CartesianPose, :xarm, [x: x, y: 0.0, z: 0.0, roll: 0.0, pitch: 0.0, yaw: yaw],
+      monotonic_time: ms * 1_000_000
+    )
   end
 
   defp wrench(ms, fx, ty) do
-    Message.new!(Wrench, :xarm,
-      [fx: fx, fy: 0.0, fz: 0.0, tx: 0.0, ty: ty, tz: 0.0],
-      monotonic_time: ms * 1_000_000)
+    Message.new!(Wrench, :xarm, [fx: fx, fy: 0.0, fz: 0.0, tx: 0.0, ty: ty, tz: 0.0],
+      monotonic_time: ms * 1_000_000
+    )
   end
 
   test "base-frame velocity crosses the yaw wrap by the shortest rotation" do
@@ -58,9 +58,15 @@ defmodule BB.Ufactory.EstimatorTest do
     assert {:noreply, state} = Velocity.handle_input(msg, state)
     msg2 = %{msg | monotonic_time: msg.monotonic_time + 20_000_000}
     assert {:noreply, ^state} = Velocity.handle_input(put_in(msg2.payload.positions, []), state)
-    assert {:noreply, ^state} = Velocity.handle_input(put_in(msg2.payload.positions, [nil]), state)
+
+    assert {:noreply, ^state} =
+             Velocity.handle_input(put_in(msg2.payload.positions, [nil]), state)
+
     assert {:noreply, _} = Velocity.handle_input(put_in(msg2.payload.names, [:j2]), state)
-    assert {:reply, [out: out], _} = Velocity.handle_input(put_in(msg2.payload.positions, [0.02]), state)
+
+    assert {:reply, [out: out], _} =
+             Velocity.handle_input(put_in(msg2.payload.positions, [0.02]), state)
+
     assert %JointState{names: [:j1], positions: [], velocities: [1.0], efforts: []} = out.payload
   end
 
@@ -85,7 +91,9 @@ defmodule BB.Ufactory.EstimatorTest do
     assert {:error, :missing_threshold} = Contact.init([])
     assert {:error, :invalid_threshold} = Contact.init(force_threshold_n: -2)
     assert {:error, :invalid_threshold} = Contact.init(torque_threshold_nm: 0)
-    assert {:error, :invalid_release_ratio} = Contact.init(force_threshold_n: 4, release_ratio: 1.1)
+
+    assert {:error, :invalid_release_ratio} =
+             Contact.init(force_threshold_n: 4, release_ratio: 1.1)
 
     {:ok, state} = Contact.init(force_threshold_n: 5, torque_threshold_nm: 2, release_ratio: 0.8)
     msg = put_in(wrench(10, -3.0, 0.0).payload.fy, 4.0)
@@ -93,8 +101,13 @@ defmodule BB.Ufactory.EstimatorTest do
     assert %Ufactory.Message.Contact{force_n: 5.0, torque_nm: +0.0, active?: true} = out.payload
     assert {:noreply, ^state} = Contact.handle_input(wrench(5, 0.0, 0.0), state)
     assert {:noreply, ^state} = Contact.handle_input(:other, state)
-    assert {:reply, [out: %{payload: %{active?: true}}], state} = Contact.handle_input(wrench(20, 4.1, 0.0), state)
-    assert {:reply, [out: %{payload: %{active?: false}}], state} = Contact.handle_input(wrench(30, 3.9, 1.0), state)
+
+    assert {:reply, [out: %{payload: %{active?: true}}], state} =
+             Contact.handle_input(wrench(20, 4.1, 0.0), state)
+
+    assert {:reply, [out: %{payload: %{active?: false}}], state} =
+             Contact.handle_input(wrench(30, 3.9, 1.0), state)
+
     torque = Ufactory.to_geometry(wrench(40, 0.0, -2.0))
     assert {:reply, [out: %{payload: %{active?: true}}], _} = Contact.handle_input(torque, state)
   end

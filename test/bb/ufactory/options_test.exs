@@ -13,14 +13,15 @@ defmodule BB.Ufactory.OptionsTest do
   @moduletag capture_log: true
 
   test "timers change once, the live controller agrees with BB and unsafe updates roll back" do
-    extra = quote do
-      parameters do
-        param :stale, type: :integer, default: 250
-        param :hz, type: :integer, default: 100
-        param :interval, type: :integer, default: 60_000
-        param :host, type: :string, default: "127.0.0.1"
+    extra =
+      quote do
+        parameters do
+          param :stale, type: :integer, default: 250
+          param :hz, type: :integer, default: 100
+          param :interval, type: :integer, default: 60_000
+          param :host, type: :string, default: "127.0.0.1"
+        end
       end
-    end
 
     controller = [
       report_stale_ms: quote(do: param([:stale])),
@@ -28,6 +29,7 @@ defmodule BB.Ufactory.OptionsTest do
       heartbeat_interval_ms: quote(do: param([:interval])),
       host: quote(do: param([:host]))
     ]
+
     %{robot: robot} = peer = start_robot(__MODULE__.Timing, [controller: controller], extra)
     BB.subscribe(robot, [:param_rejected])
     pid = BB.Process.whereis(robot, :xarm)
@@ -61,11 +63,13 @@ defmodule BB.Ufactory.OptionsTest do
   end
 
   test "changing the disarm action replaces the registered safety callback" do
-    extra = quote do
-      parameters do
-        param :action, type: :atom, default: :stop
+    extra =
+      quote do
+        parameters do
+          param :action, type: :atom, default: :stop
+        end
       end
-    end
+
     controller = [disarm_action: quote(do: param([:action]))]
     %{robot: robot} = peer = start_robot(__MODULE__.Action, [controller: controller], extra)
     pid = BB.Process.whereis(robot, :xarm)
@@ -82,25 +86,33 @@ defmodule BB.Ufactory.OptionsTest do
   end
 
   test "accessory speeds survive a controller restart and motion defaults reach the wire" do
-    extra = quote do
-      parameters do
-        param :grip, type: :integer, default: 500
-        param :rail, type: :integer, default: 200
-        param :cart, type: :float, default: 100.0
+    extra =
+      quote do
+        parameters do
+          param :grip, type: :integer, default: 500
+          param :rail, type: :integer, default: 200
+          param :cart, type: :float, default: 100.0
+        end
       end
-    end
 
     opts = [
       gripper: [speed: quote(do: param([:grip]))],
       linear_track: [speed: quote(do: param([:rail]))],
       cartesian: [speed: quote(do: param([:cart]))]
     ]
+
     %{robot: robot} = peer = start_robot(__MODULE__.Speeds, opts, extra)
     BB.subscribe(robot, [:param_rejected])
-    for {key, actuator, speed} <- [{:grip, :gripper, 800}, {:rail, :track, 175}, {:cart, :cartesian, 42.0}] do
+
+    for {key, actuator, speed} <- [
+          {:grip, :gripper, 800},
+          {:rail, :track, 175},
+          {:cart, :cartesian, 42.0}
+        ] do
       set(robot, key, speed)
       assert eventually(fn -> user(BB.Process.whereis(robot, actuator)).speed == speed end)
     end
+
     reject(robot, :grip, 70_000, 800)
     assert :ok = GenServer.stop(BB.Process.whereis(robot, :xarm))
     {:ok, cmd} = :gen_tcp.accept(peer.listener, 1_000)
@@ -111,8 +123,9 @@ defmodule BB.Ufactory.OptionsTest do
     assert {0x7C, speed} in payloads
     reject(robot, :grip, 900, 800)
     publish_report(robot, report)
-    pose = BB.Ufactory.Message.Command.CartesianMove.new!(:cartesian, x: 100, y: 0, z: 20, roll: 0, pitch: 0, yaw: 0)
-    assert {:ok, :accepted} = BB.call(robot, :cartesian, {:command, BB.Test.Commands.stamp(robot, pose)})
+
+    pose = [x: 100, y: 0, z: 20, roll: 0, pitch: 0, yaw: 0]
+    assert {:ok, :accepted} = BB.Ufactory.move_cartesian(robot, :cartesian, pose)
     assert {0x15, <<_::binary-24, 42.0::float-little-32, _::binary>>} = await_frame(cmd, [0x15])
     task = Task.async(fn -> BB.Actuator.set_position(robot, :track, 100.0) end)
     assert {0x7C, <<_, _, 3, _::binary>>} = await_frame(cmd, [0x7C])
@@ -125,8 +138,13 @@ defmodule BB.Ufactory.OptionsTest do
   end
 
   test "fixed hardware bindings and firmware writes require a restart" do
-    for module <- [BB.Ufactory.Actuator.Joint, BB.Ufactory.Sensor.CartesianPose, BB.Ufactory.Sensor.JointState,
-      BB.Ufactory.Sensor.Collision, BB.Ufactory.Sensor.ForceTorque] do
+    for module <- [
+          BB.Ufactory.Actuator.Joint,
+          BB.Ufactory.Sensor.CartesianPose,
+          BB.Ufactory.Sensor.JointState,
+          BB.Ufactory.Sensor.Collision,
+          BB.Ufactory.Sensor.ForceTorque
+        ] do
       assert {:error, :restart_required} = module.handle_options([controller: :other], %{})
     end
   end
@@ -136,7 +154,10 @@ defmodule BB.Ufactory.OptionsTest do
 
   defp reject(robot, key, value, retained) do
     set(robot, key, value)
-    assert_receive {:bb, [:param_rejected, ^key], %{payload: %Parameter.Rejected{value: ^value}}}, 1_000
+
+    assert_receive {:bb, [:param_rejected, ^key], %{payload: %Parameter.Rejected{value: ^value}}},
+                   1_000
+
     assert eventually(fn -> Parameter.get(robot, [key]) == {:ok, retained} end)
   end
 end

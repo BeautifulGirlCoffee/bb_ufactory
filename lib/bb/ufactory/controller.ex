@@ -190,8 +190,7 @@ defmodule BB.Ufactory.Controller do
       ignore_error_codes: [
         type: {:list, :non_neg_integer},
         default: [],
-        doc:
-          "Codes visible in ArmStatus but excluded from fault notification and latching."
+        doc: "Codes visible in ArmStatus but excluded from fault notification and latching."
       ]
     ]
 
@@ -484,8 +483,14 @@ defmodule BB.Ufactory.Controller do
   end
 
   @mutable_options [
-    :loop_hz, :heartbeat_interval_ms, :report_stale_ms, :feedback_loss_fatal_ms,
-    :auto_clear_errors, :error_report_grace_ms, :ignore_error_codes, :hardware_fault_action,
+    :loop_hz,
+    :heartbeat_interval_ms,
+    :report_stale_ms,
+    :feedback_loss_fatal_ms,
+    :auto_clear_errors,
+    :error_report_grace_ms,
+    :ignore_error_codes,
+    :hardware_fault_action,
     :disarm_action
   ]
 
@@ -494,12 +499,13 @@ defmodule BB.Ufactory.Controller do
     with {:ok, next} <- Options.change(opts, state, @mutable_options) do
       if next.disarm_action != state.disarm_action, do: register_safety(state.bb, opts)
 
-      next = if next.loop_hz != state.loop_hz do
-        Loop.cancel(state.loop)
-        %{next | loop: start_loop(state.bb, next.loop_hz)}
-      else
-        next
-      end
+      next =
+        if next.loop_hz != state.loop_hz do
+          Loop.cancel(state.loop)
+          %{next | loop: start_loop(state.bb, next.loop_hz)}
+        else
+          next
+        end
 
       if next.report_stale_ms != state.report_stale_ms and is_integer(state.last_report_at) and
            not is_nil(state.report_socket) do
@@ -512,12 +518,14 @@ defmodule BB.Ufactory.Controller do
 
   defp register_safety(bb, opts) do
     BB.Safety.register(__MODULE__,
-      robot: bb.robot, path: bb.path,
+      robot: bb.robot,
+      path: bb.path,
       opts: Keyword.take(opts, [:host, :port, :model, :disarm_action, :normal_report_port])
     )
   end
 
-  defp start_loop(bb, hz), do: bb |> Loop.new(clock: {:rate, hz}, label: :joint_control) |> Loop.arm()
+  defp start_loop(bb, hz),
+    do: bb |> Loop.new(clock: {:rate, hz}, label: :joint_control) |> Loop.arm()
 
   defp schedule_heartbeat(ms), do: :erlang.start_timer(ms, self(), :heartbeat)
 
@@ -619,7 +627,7 @@ defmodule BB.Ufactory.Controller do
            | report_socket: socket,
              buffer: <<>>,
              last_report_at: nil,
-        last_wrench_at: nil,
+             last_wrench_at: nil,
              reconnect_attempts: 0,
              report_reconnect_pending: false
          }}
@@ -655,7 +663,13 @@ defmodule BB.Ufactory.Controller do
     state = %{state | heartbeat_ref: nil}
 
     with {:ok, state} <- send_command(Protocol.heartbeat(), state),
-         {:ok, state} <- request(Protocol.cmd_get_error(0), {:poll, state.arm_epoch}, @response_timeout_ms, state) do
+         {:ok, state} <-
+           request(
+             Protocol.cmd_get_error(0),
+             {:poll, state.arm_epoch},
+             @response_timeout_ms,
+             state
+           ) do
       {:noreply, state}
     else
       {:fatal, reason, state} -> cmd_socket_fatal(reason, state)
@@ -686,7 +700,8 @@ defmodule BB.Ufactory.Controller do
     end
   end
 
-  def handle_info({:activate_arm, token, epoch}, %{pending_arm: token} = state) when is_reference(token) do
+  def handle_info({:activate_arm, token, epoch}, %{pending_arm: token} = state)
+      when is_reference(token) do
     case arm_init_sequence(%{state | pending_arm: nil}, epoch) do
       {:ok, state} -> {:noreply, ArmSession.ready(state, epoch)}
       {:inactive, state} -> {:noreply, ArmSession.close(state)}
@@ -702,7 +717,8 @@ defmodule BB.Ufactory.Controller do
   def handle_info(
         {:bb, [:state_machine], %Message{payload: %Transition{from: from, to: to}}},
         state
-      ) when from in [:armed, :disarming] and to in [:disarming, :disarmed, :error] do
+      )
+      when from in [:armed, :disarming] and to in [:disarming, :disarmed, :error] do
     frame =
       case state.disarm_action do
         :stop -> Protocol.cmd_stop(state.txn_id)
@@ -967,7 +983,8 @@ defmodule BB.Ufactory.Controller do
     deadline = System.monotonic_time(:millisecond) + @response_timeout_ms
 
     with :ok <- :gen_tcp.send(state.cmd_socket, frame),
-         {:ok, status, params} <- CommandSocket.receive_response(state.cmd_socket, id, register, <<>>, deadline) do
+         {:ok, status, params} <-
+           CommandSocket.receive_response(state.cmd_socket, id, register, <<>>, deadline) do
       if (status &&& 0x48) == 0 do
         {:ok, params, %{state | txn_id: next_txn(id)}}
       else
@@ -1075,10 +1092,12 @@ defmodule BB.Ufactory.Controller do
   # below the firmware speed hint floor.
   defp batch_rates(rows, state) do
     max_speed = state.model_config.max_speed_rads
-    limits = for {{_, target, hint}, i} <- Enum.with_index(rows, 1), target != nil do
-      {speed, accel} = :ets.lookup_element(state.ets, {:rate_limits, i}, 2, {max_speed, nil})
-      {min(speed, max(hint || max_speed, 0.01)), accel}
-    end
+
+    limits =
+      for {{_, target, hint}, i} <- Enum.with_index(rows, 1), target != nil do
+        {speed, accel} = :ets.lookup_element(state.ets, {:rate_limits, i}, 2, {max_speed, nil})
+        {min(speed, max(hint || max_speed, 0.01)), accel}
+      end
 
     speed = Enum.reduce(limits, max_speed, fn {speed, _}, cap -> min(speed, cap) end)
     accel = Enum.reduce(limits, speed * 10.0, fn {_, accel}, cap -> min(accel || cap, cap) end)
@@ -1177,6 +1196,7 @@ defmodule BB.Ufactory.Controller do
   # that only the :reconnect_report handler clears.
   defp schedule_report_reconnect(state) do
     :ets.insert(state.ets, {:feedback_until, nil})
+
     if state.report_reconnect_pending do
       state
     else
@@ -1250,7 +1270,9 @@ defmodule BB.Ufactory.Controller do
 
   defp publish_report_message(state, {monotonic_time, wall_time}, suffix, payload, fields) do
     case Message.new(payload, state.controller_name, fields,
-           monotonic_time: monotonic_time, wall_time: wall_time) do
+           monotonic_time: monotonic_time,
+           wall_time: wall_time
+         ) do
       {:ok, message} ->
         BB.publish(state.bb.robot, [:sensor, state.controller_name | suffix], message)
 
