@@ -162,6 +162,30 @@ defmodule BB.Ufactory.SimulatorTest do
     end
 
     if @model == :xarm6 do
+      test "BB and the firmware agree on flange position and orientation", %{socket: socket} do
+        robot = BB.Ufactory.Robots.XArm6.robot()
+
+        for angles <- [
+              [0.17, -0.35, -0.75, 0.41, 0.5, -0.18],
+              [-0.8, 0.45, -1.9, -0.4, 1.18, 1.4],
+              [1.5, -0.5, -0.31, 1.25, -0.35, -2.7]
+            ] do
+          assert {:ok, {0x2C, _status, params}, _rest} =
+                   command(socket, Protocol.cmd_get_fk(0, angles))
+
+          assert {:ok, {x, y, z, roll, pitch, yaw}} = Protocol.parse_fk_response(params)
+
+          pose = CartesianPose.new!(:xarm, x: x, y: y, z: z, roll: roll, pitch: pitch, yaw: yaw)
+          firmware = BB.Ufactory.to_geometry(pose).payload.transform
+          positions = Map.new(Enum.zip([:j1, :j2, :j3, :j4, :j5, :j6], angles))
+          model = BB.Robot.Kinematics.forward_kinematics(robot, positions, :link6)
+
+          for index <- 0..11 do
+            assert_in_delta elem(model.m, index), elem(firmware.m, index), 0.001
+          end
+        end
+      end
+
       test "FK of the zero pose matches the xArm6 kinematic model", %{socket: socket} do
         assert {:ok, {0x2C, _status, params}, _rest} =
                  command(socket, Protocol.cmd_get_fk(0, List.duplicate(0.0, 6)))

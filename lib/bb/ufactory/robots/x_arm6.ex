@@ -15,10 +15,14 @@ defmodule BB.Ufactory.Robots.XArm6.Definition do
         loop_hz: 100,
         simulation: :mock,
         controller: [],
+        collision_geometry: :none,
         cartesian: true,
         gripper: false,
         linear_track: false
       )
+
+    geometry = Keyword.fetch!(opts, :collision_geometry)
+    unless geometry in [:none, :boxes], do: raise(ArgumentError, "expected collision_geometry: :none or :boxes")
 
     controller_opts =
       Keyword.merge(
@@ -65,11 +69,21 @@ defmodule BB.Ufactory.Robots.XArm6.Definition do
         )
       end
 
+      # BB 0.39 composes joint origins as R * T. At J4 and J6 the parent
+      # Y translations are therefore local Z offsets before the -90° roll.
       topology do
         link :base do
+            unquote_splicing(boxes(geometry, :base))
+
           # J1 — base rotation. ±360°, 50 N·m, 180°/s
           joint :j1 do
             type(:revolute)
+            axis do
+            end
+
+              origin do
+                z(~u(267 millimeter))
+              end
 
             limit do
               lower(~u(-360 degree))
@@ -81,9 +95,17 @@ defmodule BB.Ufactory.Robots.XArm6.Definition do
             actuator(:j1_motor, {BB.Ufactory.Actuator.Joint, joint: 1, controller: :xarm})
 
             link :link1 do
+                unquote_splicing(boxes(geometry, :link1))
+
               # J2 — shoulder. -118° / +120° (-2.059 / +2.094 rad), 50 N·m
               joint :j2 do
                 type(:revolute)
+            axis do
+            end
+
+                  origin do
+                    roll(~u(-90 degree))
+                  end
 
                 limit do
                   lower(~u(-118 degree))
@@ -95,9 +117,18 @@ defmodule BB.Ufactory.Robots.XArm6.Definition do
                 actuator(:j2_motor, {BB.Ufactory.Actuator.Joint, joint: 2, controller: :xarm})
 
                 link :link2 do
+                    unquote_splicing(boxes(geometry, :link2))
+
                   # J3 — elbow. -225° / +11° (-3.927 / +0.192 rad), 32 N·m
                   joint :j3 do
                     type(:revolute)
+            axis do
+            end
+
+                      origin do
+                        x(~u(53.5 millimeter))
+                        y(~u(-284.5 millimeter))
+                      end
 
                     limit do
                       lower(~u(-225 degree))
@@ -109,9 +140,19 @@ defmodule BB.Ufactory.Robots.XArm6.Definition do
                     actuator(:j3_motor, {BB.Ufactory.Actuator.Joint, joint: 3, controller: :xarm})
 
                     link :link3 do
+                        unquote_splicing(boxes(geometry, :link3))
+
                       # J4 — forearm roll. ±360°, 32 N·m
                       joint :j4 do
                         type(:revolute)
+            axis do
+            end
+
+                          origin do
+                            roll(~u(-90 degree))
+                            x(~u(77.5 millimeter))
+                            z(~u(342.5 millimeter))
+                          end
 
                         limit do
                           lower(~u(-360 degree))
@@ -126,9 +167,17 @@ defmodule BB.Ufactory.Robots.XArm6.Definition do
                         )
 
                         link :link4 do
+                            unquote_splicing(boxes(geometry, :link4))
+
                           # J5 — wrist pitch. -97° / +180° (-1.693 / +π rad), 32 N·m
                           joint :j5 do
                             type(:revolute)
+            axis do
+            end
+
+                              origin do
+                                roll(~u(90 degree))
+                              end
 
                             limit do
                               lower(~u(-97 degree))
@@ -143,9 +192,19 @@ defmodule BB.Ufactory.Robots.XArm6.Definition do
                             )
 
                             link :link5 do
+                                unquote_splicing(boxes(geometry, :link5))
+
                               # J6 — wrist roll / TCP. ±360°, 20 N·m
                               joint :j6 do
                                 type(:revolute)
+            axis do
+            end
+
+                                  origin do
+                                    roll(~u(-90 degree))
+                                    x(~u(76 millimeter))
+                                    z(~u(97 millimeter))
+                                  end
 
                                 limit do
                                   lower(~u(-360 degree))
@@ -160,6 +219,8 @@ defmodule BB.Ufactory.Robots.XArm6.Definition do
                                 )
 
                                 link :link6 do
+                                    unquote_splicing(boxes(geometry, :link6))
+
                                   (unquote_splicing(cartesian_mount ++ gripper_mount))
                                 end
                               end
@@ -179,6 +240,43 @@ defmodule BB.Ufactory.Robots.XArm6.Definition do
       end
     end
   end
+
+  # Outward-rounded millimetre bounds of the nominal xArm6 meshes, in
+  # each link frame. Split the upper arm at y = -195 mm to avoid a spurious
+  # collision with the forearm at zero. See the geometry guide for provenance.
+  @boxes %{
+    base: [{{-93, -63, -1}, {63, 63, 155}}],
+    link1: [{{-49, -57, -112}, {49, 76, 49}}],
+    link2: [{{-48, -195, -43}, {48, 48, 120}},
+            {{-42, -328, -70}, {96, -195, 68}}],
+    link3: [{{-43, -43, -43}, {121, 170, 107}}],
+    link4: [{{-43, -43, -174}, {43, 87, 38}}],
+    link5: [{{-38, -38, -38}, {114, 69, 58}}],
+    link6: [{{-38, -52, -28}, {38, 38, 0}}]
+  }
+
+  defp boxes(:none, _link), do: []
+
+  defp boxes(:boxes, link) do
+    for {{x0, y0, z0}, {x1, y1, z1}} <- Map.fetch!(@boxes, link) do
+      quote do
+        collision do
+          origin do
+            x(unquote(mm((x0 + x1) / 2)))
+            y(unquote(mm((y0 + y1) / 2)))
+            z(unquote(mm((z0 + z1) / 2)))
+          end
+          box do
+            x(unquote(mm(x1 - x0)))
+            y(unquote(mm(y1 - y0)))
+            z(unquote(mm(z1 - z0)))
+          end
+        end
+      end
+    end
+  end
+
+  defp mm(value), do: Macro.escape(BB.Unit.sigil_u("#{value} millimeter", []))
 
   # Accessory actuators hang off fixed mount joints: bb's DSL only allows
   # actuators under joints, and a fixed joint carries no limits, so the
@@ -242,6 +340,9 @@ defmodule BB.Ufactory.Robots.XArm6 do
   * `:controller` — extra `BB.Ufactory.Controller` options merged into the
     child spec, e.g. `[tcp_offset: {0.0, 0.0, 172.0, 0.0, 0.0, 0.0},
     reduced_mode: true]`
+  * `:collision_geometry` — `:boxes` adds nominal link bounds for
+    `BB.Collision`. Defaults to `:none`. These approximate the bare arm and
+    exclude accessories, tools, cables and calibration offsets.
   * `:cartesian` — a `:cartesian` actuator (`BB.Ufactory.Actuator.Cartesian`)
     on a fixed mount at `:link6`, for `CartesianMove` commands. **Enabled by
     default** (it needs no extra hardware); pass `false` to omit, or a
@@ -271,6 +372,23 @@ defmodule BB.Ufactory.Robots.XArm6 do
   This module is itself a complete robot (host `192.168.1.111`) and can be
   started directly, which the library's own simulator tests do.
   """
+
+  @doc """
+  Export this xArm6 template or a robot built with it to URDF.
+
+  BB 0.39 applies rotations to joint-origin translations during forward
+  kinematics, but its exporter copies the untranslated coordinates. Restore
+  the parent-frame displacements at J4 and J6 for URDF consumers.
+  """
+  @spec urdf(module()) :: {:ok, String.t()}
+  def urdf(module \\ __MODULE__) do
+    robot = module.robot()
+    joints = Enum.reduce([:j4, :j6], robot.joints, fn name, joints ->
+      update_in(joints, [name, Access.key!(:origin), Access.key!(:position)],
+        fn {x, _, z} -> {x, z, 0.0} end)
+    end)
+    BB.Urdf.Exporter.export_robot(%{robot | joints: joints})
+  end
 
   # credo:disable-for-lines:12 Credo.Check.Design.AliasUsage
   # (An alias inside the __using__ quote would leak into the caller's scope.)
