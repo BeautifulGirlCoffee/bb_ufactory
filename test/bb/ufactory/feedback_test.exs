@@ -79,6 +79,44 @@ defmodule BB.Ufactory.FeedbackTest do
     shutdown_robot(peer)
   end
 
+  test "BB.Motion joint maps reach one batched move, preserving the measured configuration" do
+    %{robot: robot} = peer = start_robot(__MODULE__.Positions)
+    BB.subscribe(robot, [:actuator])
+    arm(robot, peer.cmd)
+    :ok = :gen_tcp.send(peer.report, <<87::32, 0::120, 0.375::float-little-32, 0::512>>)
+
+    assert_receive {:bb, [:sensor, :xarm], %Message{payload: %{positions: [_, _, _, 0.375 | _]}}},
+                   1_000
+
+    positions = %{j1: 0.125, j2: -0.25, j3: -0.5}
+    id = make_ref()
+    assert :ok = BB.Motion.send_positions(robot, positions, command_id: id, velocity: 0.5)
+
+    for {joint, target} <- positions do
+      assert_receive {:bb, [:actuator | _],
+                      %Message{
+                        frame_id: ^joint,
+                        payload: %BB.Message.Actuator.BeginMotion{
+                          command_id: ^id,
+                          target_position: ^target
+                        }
+                      }},
+                     1_000
+    end
+
+    # Commands can straddle a tick. The complete target must reach the
+    # wire, and untouched joints must keep their measured positions.
+    expected = Protocol.cmd_move_joints(0, [0.125, -0.25, -0.5, 0.375, 0.0, 0.0], 0.5, 5.0)
+    frame = {0x17, wire_payload(expected)}
+    assert ^frame = await_frame(peer.cmd, [frame])
+    measured = robot |> Runtime.get_robot_state() |> State.get_all_configurations()
+    assert Map.take(measured, [:j1, :j2, :j3, :j4]) == %{j1: 0.0, j2: 0.0, j3: 0.0, j4: 0.375}
+
+    assert :ok = disarm_with_ack(robot, peer.listener)
+    assert {:error, %BB.Error.State.NotArmed{}} = BB.Motion.send_positions(robot, positions)
+    shutdown_robot(peer)
+  end
+
   test "direct Cartesian delivery returns a correlated driver refusal without feedback" do
     %{robot: robot} = peer = start_robot(__MODULE__.Direct)
     arm(robot, peer.cmd)

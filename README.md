@@ -126,10 +126,18 @@ Kinematic simulation skips the driver readiness check.
 # Returns :ok on acceptance or {:error, reason} on refusal
 :ok = BB.Actuator.set_position(MyRobot, :j1_motor, 0.5)
 
+# BB.Motion uses joint names and radians for a group of targets.
+:ok = BB.Motion.send_positions(MyRobot, %{j1: 0.125, j2: -0.25}, velocity: 0.5)
+
 # Brake a joint at its current position / actively hold it there
 BB.Actuator.stop(MyRobot, :j1_motor, delivery: :pubsub)
 BB.Actuator.hold(MyRobot, :j1_motor, delivery: :pubsub)
 ```
+
+`BB.Motion.send_positions/3` sends individual commands concurrently. The
+driver batches accepted targets each tick. The group can straddle a tick
+and one command may fail after another succeeded. Use measured joint
+feedback to track movement.
 
 ### Cartesian Motion
 
