@@ -7,6 +7,8 @@ defmodule BB.Ufactory.Accessory do
 
   import Bitwise
   alias BB.Error.Protocol.Ufactory.CommandFailed
+  alias BB.Ufactory.ArmSession
+  alias BB.Ufactory.CommandSocket
 
   # These entries belong to the accessory process, which survives a controller
   # restart. A new controller restores them before it handles an arm transition.
@@ -31,6 +33,16 @@ defmodule BB.Ufactory.Accessory do
     ])
   end
 
+  # Snapshot the endpoint in Safety's independent callback, so neither
+  # the controller nor its ETS table has to survive until disarm.
+  @spec register_disarm(module(), keyword()) :: :ok
+  def register_disarm(module, opts) do
+    bb = Keyword.fetch!(opts, :bb)
+    table = ArmSession.table_name(bb.robot, Keyword.fetch!(opts, :controller))
+    endpoint = ArmSession.endpoint(table)
+    BB.Safety.register(module, robot: bb.robot, path: bb.path, opts: Keyword.put(opts, :endpoint, endpoint))
+  end
+
   @doc "Disables an RS485 accessory and verifies the device’s write acknowledgement."
   @spec disable(keyword(), binary()) :: :ok | {:error, term()}
   def disable(opts, frame) do
@@ -38,12 +50,17 @@ defmodule BB.Ufactory.Accessory do
     controller = Keyword.fetch!(opts, :controller)
     <<_header::binary-7, expected_echo::binary-7, _::binary>> = frame
 
-    case BB.Process.call(bb.robot, controller, {:send_and_recv, frame}) do
+    result = CommandSocket.call(bb.robot, controller, {:send_and_recv, frame})
+    case retry_disable(result, opts[:endpoint], frame) do
       {:ok, {0x7C, status, ^expected_echo}, _} when (status &&& 0x48) == 0 -> :ok
       {:error, reason} -> CommandFailed.reply(:accessory_disarm, reason)
       response -> CommandFailed.reply(:accessory_disarm, {:unconfirmed, response})
     end
-  catch
-    kind, reason -> CommandFailed.reply(:accessory_disarm, {kind, reason})
   end
+
+  # The disable write is idempotent. Never retry an explicit device refusal.
+  defp retry_disable({:error, _}, {_, _} = endpoint, frame),
+    do: CommandSocket.exchange(endpoint, frame)
+
+  defp retry_disable(response, _, _), do: response
 end

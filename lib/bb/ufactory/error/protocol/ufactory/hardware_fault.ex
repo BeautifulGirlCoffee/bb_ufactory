@@ -6,15 +6,16 @@ defmodule BB.Error.Protocol.Ufactory.HardwareFault do
   @moduledoc """
   Structured error for xArm controller hardware faults.
 
-  Raised when the real-time report frame contains a non-zero `error_code`. The
-  controller calls `BB.Safety.report_error/3` with this exception, which triggers
-  automatic disarm via the robot's topology supervisor.
+  Published on `[:safety, :error]` when GET_ERROR returns a new, unsuppressed
+  nonzero code. `BB.Safety.report_error/3` only notifies subscribers. The driver
+  separately latches the active epoch in `:error` and requests hardware disarm,
+  unless configured with `hardware_fault_action: :report`.
 
   ## Error Code Table
 
   Error codes come from the `ControllerErrorCodeMap` in the xArm Python SDK
-  (`xarm/core/config/x_code.py`). All codes are severity `:critical` — any
-  non-zero error code stops the arm.
+  (`xarm/core/config/x_code.py`). All codes have severity `:critical`.
+  A fault notification does not confirm that motion has stopped.
 
   | Code | Title |
   |------|-------|

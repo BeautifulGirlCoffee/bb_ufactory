@@ -41,6 +41,7 @@ defmodule BB.Ufactory.Actuator.JointTest do
     ets = :ets.new(:joint_test_ets, [:public, :set])
     for i <- 1..6, do: :ets.insert(ets, {i, nil, nil, nil, nil, nil})
     :ets.insert(ets, {:arm, 0, 0, nil})
+    :ets.insert(ets, {:arm_epoch, @epoch})
     ets
   end
 

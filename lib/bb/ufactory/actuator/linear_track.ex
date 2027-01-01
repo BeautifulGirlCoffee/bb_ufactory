@@ -81,6 +81,7 @@ defmodule BB.Ufactory.Actuator.LinearTrack do
   alias BB.Message.Actuator.BeginMotion
   alias BB.Message.Actuator.Command
   alias BB.Ufactory.Accessory
+  alias BB.Ufactory.CommandSocket
   alias BB.Ufactory.Protocol
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
@@ -93,7 +94,7 @@ defmodule BB.Ufactory.Actuator.LinearTrack do
     stroke_mm = Keyword.get(opts, :stroke_mm, 700)
     mm_per_unit = if Keyword.get(opts, :position_unit) == :meter, do: 1000.0, else: 1.0
 
-    BB.Safety.register(__MODULE__, robot: bb.robot, path: bb.path, opts: opts)
+    Accessory.register_disarm(__MODULE__, opts)
     register_arm_frames(bb.robot, controller)
 
     {:ok,
@@ -180,13 +181,13 @@ defmodule BB.Ufactory.Actuator.LinearTrack do
 
     # Speed must be set before position so the arm uses the new speed for this move.
     with :ok <-
-           BB.Process.call(
+           CommandSocket.call(
              state.bb.robot,
              state.controller,
              {:send_motion, message.arm_epoch, spd_frame}
            ),
          :ok <-
-           BB.Process.call(
+           CommandSocket.call(
              state.bb.robot,
              state.controller,
              {:send_motion, message.arm_epoch, pos_frame}
@@ -222,7 +223,7 @@ defmodule BB.Ufactory.Actuator.LinearTrack do
   defp read_track_position(robot, controller) do
     frame = Protocol.cmd_linear_track_read_position(0)
 
-    case BB.Process.call(robot, controller, {:send_and_recv, frame}) do
+    case CommandSocket.call(robot, controller, {:send_and_recv, frame}) do
       {:ok, {_reg, 0x00, params}, _rest} ->
         case Protocol.parse_linear_track_position(params) do
           {:ok, pos_mm} -> {:ok, pos_mm}

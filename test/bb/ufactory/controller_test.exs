@@ -192,6 +192,8 @@ defmodule BB.Ufactory.ControllerTest do
       feedback_loss_fatal_ms: 3_000,
       arm_frames: [],
       arm_epoch: nil,
+      blocked_epoch: nil,
+      hardware_fault_action: :latch,
       tcp_offset: nil,
       tcp_load: nil,
       reduced_mode: false,
@@ -641,6 +643,8 @@ defmodule BB.Ufactory.ControllerTest do
       # process — a lost write is a silently dropped command, or an undone
       # Stop/Hold brake latch.
       frame = build_87_byte_frame(angles: List.duplicate(0.25, 7))
+
+      :ets.insert(state.ets, {:arm_epoch, @epoch})
 
       joint_state = %{
         bb: %{robot: TestRobot, path: [:j1, :motor]},

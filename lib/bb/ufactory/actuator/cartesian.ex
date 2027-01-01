@@ -69,6 +69,7 @@ defmodule BB.Ufactory.Actuator.Cartesian do
   alias BB.Message
   alias BB.Message.Actuator.BeginMotion
   alias BB.Ufactory.Message.Command.CartesianMove
+  alias BB.Ufactory.CommandSocket
   alias BB.Ufactory.Protocol
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
@@ -145,7 +146,7 @@ defmodule BB.Ufactory.Actuator.Cartesian do
   defp send_cartesian(pose, speed, accel, message, state) do
     frame = Protocol.cmd_move_cartesian(0, pose, speed, accel)
 
-    case BB.Process.call(
+    case CommandSocket.call(
            state.bb.robot,
            state.controller,
            {:send_motion, message.arm_epoch, frame}

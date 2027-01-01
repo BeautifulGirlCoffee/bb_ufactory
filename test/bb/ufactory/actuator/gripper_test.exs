@@ -18,6 +18,7 @@ defmodule BB.Ufactory.Actuator.GripperTest do
   alias BB.Message.Actuator.BeginMotion
   alias BB.Message.Actuator.Command
   alias BB.Ufactory.Actuator.Gripper
+  alias BB.Ufactory.ArmSession
   alias BB.Ufactory.Protocol
 
   defp make_state(opts \\ []) do
@@ -270,6 +271,41 @@ defmodule BB.Ufactory.Actuator.GripperTest do
 
       opts = [bb: %{robot: TestRobot, path: [:gripper]}, controller: :xarm]
       assert :ok = Gripper.disarm(opts)
+    end
+
+    test "disables over a fresh socket after the controller and its table are lost" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listener)
+      table = :ets.new(ArmSession.table_name(TestRobot, :xarm), [:named_table])
+      :ets.insert(table, {:endpoint, {"127.0.0.1", port}})
+      owner = self()
+      BB.Safety |> expect(:register, fn Gripper, registration ->
+        send(owner, {:disarm, registration[:opts]})
+        :ok
+      end)
+      BB.Process |> expect(:call, fn _, _, {:register_arm_frames, _, _} -> :ok end)
+      assert {:ok, _} = Gripper.init(bb: %{robot: TestRobot, path: [:gripper]}, controller: :xarm)
+      assert_receive {:disarm, opts}
+      :ets.delete(table)
+      BB.Process |> expect(:call, fn _, _, _ -> exit(:noproc) end)
+      frame = Protocol.cmd_gripper_enable(0, false)
+      server = Task.async(fn ->
+        {:ok, socket} = :gen_tcp.accept(listener, 1_000)
+        assert {:ok, ^frame} = :gen_tcp.recv(socket, byte_size(frame), 1_000)
+        echo = binary_part(frame, 7, 7)
+        :gen_tcp.send(socket, Protocol.build_frame(0, 0x7C, <<0, echo::binary>>))
+      end)
+      assert :ok = Gripper.disarm(opts)
+      assert :ok = Task.await(server)
+    end
+
+    test "does not retry an explicit accessory rejection on a fresh socket" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listener)
+      BB.Process |> expect(:call, fn _, _, _ -> {:ok, {0x7C, 0x40, <<>>}, <<>>} end)
+      assert {:error, %CommandFailed{reason: {:unconfirmed, _}}} =
+          Gripper.disarm(bb: %{robot: TestRobot}, controller: :xarm, endpoint: {"127.0.0.1", port})
+      assert {:error, :timeout} = :gen_tcp.accept(listener, 25)
     end
 
     test "returns an error even when controller call fails" do

@@ -73,6 +73,7 @@ defmodule BB.Ufactory.Actuator.Joint do
   alias BB.Message
   alias BB.Message.Actuator.BeginMotion
   alias BB.Message.Actuator.Command
+  alias BB.Ufactory.ArmSession
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
 
@@ -138,45 +139,58 @@ defmodule BB.Ufactory.Actuator.Joint do
   # ── handle_command/2 — all transports converge here ─────────────────────────
 
   @impl BB.Actuator
-  def handle_command(%Message{payload: %Command.Position{} = cmd, arm_epoch: epoch}, state) do
-    {:noreply, apply_position_command(cmd, epoch, state)}
+  def handle_command(%Message{arm_epoch: epoch} = message, state) do
+    # Pin this command to the current table, keeping its registered name
+    # in long-lived state for future arm sessions.
+    with {:ok, table} <- ArmSession.table(state.ets, epoch),
+         :ok <- dispatch(message, %{state | ets: table}) do
+      {:noreply, state}
+    else
+      :error -> {:reply, CommandFailed.reply(:motion, :inactive_arm_epoch), state}
+      {:error, _} = error -> {:reply, error, state}
+    end
+  rescue
+    # The controller can die between the epoch check and the ETS write.
+    ArgumentError -> {:reply, CommandFailed.reply(:motion, :controller_unavailable), state}
+  end
+
+  defp dispatch(%Message{payload: %Command.Position{} = cmd, arm_epoch: epoch}, state) do
+    apply_position_command(cmd, epoch, state)
   end
 
   # Both :immediate and :decelerate stop modes brake at the current position —
   # the firmware's own planner always decelerates smoothly, so the distinction
   # has no hardware expression here.
-  def handle_command(%Message{payload: %Command.Stop{}, arm_epoch: epoch}, state) do
+  defp dispatch(%Message{payload: %Command.Stop{}, arm_epoch: epoch}, state) do
     case brake_at_current(state, epoch) do
       :ok ->
-        {:noreply, state}
+        :ok
 
       :no_feedback ->
         # No report frame yet means the loop has never dispatched a move
         # (it skips ticks while any joint's position is unknown), so
         # clearing the pending target cancels the motion outright.
         clear_set_position(state.ets, state.joint)
-        {:noreply, state}
     end
   end
 
-  def handle_command(%Message{payload: %Command.Hold{}, arm_epoch: epoch}, state) do
+  defp dispatch(%Message{payload: %Command.Hold{}, arm_epoch: epoch}, state) do
     case brake_at_current(state, epoch) do
       :ok ->
-        {:noreply, state}
+        :ok
 
       :no_feedback ->
-        # Logged because pubsub/cast delivery discards the error reply — a
-        # refused brake must leave a trace somewhere.
+        # Log for callers that did not request a correlated rejection.
         Logger.warning(
           "[BB.Ufactory.Actuator.Joint] J#{state.joint} Hold refused: current position unknown"
         )
 
-        {:reply, CommandFailed.reply(:hold, :position_unknown), state}
+        CommandFailed.reply(:hold, :position_unknown)
     end
   end
 
-  def handle_command(%Message{payload: payload}, state) do
-    {:reply, {:error, {:unsupported_command, payload.__struct__}}, state}
+  defp dispatch(%Message{payload: payload}, _state) do
+    {:error, {:unsupported_command, payload.__struct__}}
   end
 
   # ── Private helpers ──────────────────────────────────────────────────────────
@@ -224,7 +238,7 @@ defmodule BB.Ufactory.Actuator.Joint do
     # speed for the whole batch, so the loop uses the slowest pending hint.
     cur_pos = write_set_position(state.ets, state.joint, clamped, cmd.velocity, epoch)
     publish_begin_motion(cmd, clamped, cur_pos, state)
-    state
+    :ok
   end
 
   # Latches the joint's current reported position as its target, so the 100 Hz

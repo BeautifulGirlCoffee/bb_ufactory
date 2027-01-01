@@ -33,8 +33,8 @@ defmodule BB.Ufactory.Actuator.Gripper do
   ## Disarm
 
   On disarm, the actuator sends `cmd_gripper_enable(false)` through the
-  controller via `BB.Process.call/3`, avoiding the need for `host`/`port`
-  in the actuator's init opts.
+  controller. If that transport fails, it uses an independent connection
+  to the endpoint saved at registration. A device refusal is final.
   """
 
   use BB.Actuator,
@@ -63,6 +63,7 @@ defmodule BB.Ufactory.Actuator.Gripper do
   alias BB.Message.Actuator.BeginMotion
   alias BB.Message.Actuator.Command
   alias BB.Ufactory.Accessory
+  alias BB.Ufactory.CommandSocket
   alias BB.Ufactory.Protocol
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
@@ -76,7 +77,7 @@ defmodule BB.Ufactory.Actuator.Gripper do
     meters_per_pulse = Keyword.get(opts, :meters_per_pulse)
 
     if is_nil(meters_per_pulse) or meters_per_pulse > 0 do
-      BB.Safety.register(__MODULE__, robot: bb.robot, path: bb.path, opts: opts)
+      Accessory.register_disarm(__MODULE__, opts)
       register_arm_frames(bb.robot, controller, speed)
 
       {:ok,
@@ -149,7 +150,7 @@ defmodule BB.Ufactory.Actuator.Gripper do
 
     frame = Protocol.cmd_gripper_position(0, pos_int)
 
-    case BB.Process.call(
+    case CommandSocket.call(
            state.bb.robot,
            state.controller,
            {:send_motion, message.arm_epoch, frame}

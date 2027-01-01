@@ -36,8 +36,13 @@ defmodule BB.Ufactory.Controller do
 
   On arm transition → `:armed`, the controller runs the full xArm init
   sequence: `cmd_clean_error` → `cmd_enable(true)` → `cmd_set_mode(0)` →
-  `cmd_set_state(0)`. On any transition away from `:armed` it sends
+  `cmd_set_state(0)`. When BB Safety begins disarming it sends
   `cmd_enable(false)` (hold) or `cmd_stop` depending on `disarm_action`.
+
+  Ordinary command activity and pre-disarm work do not end an arm session.
+  Loss of an armed controller, prolonged loss of feedback during motion and,
+  by default, unsuppressed hardware faults fence motion and latch BB in
+  `:error`. Inspect the hardware before acknowledging any latch.
 
   The `disarm/1` safety callback opens a **fresh** TCP connection so it can
   send `cmd_stop` even if the GenServer process has crashed. It never raises.
@@ -169,24 +174,26 @@ defmodule BB.Ufactory.Controller do
             "`:armed` transition. When true, `cmd_clean_error` is sent before " <>
             "enabling motors. Set to false to require manual error clearing."
       ],
+      hardware_fault_action: [
+        type: {:in, [:latch, :report]},
+        default: :latch,
+        doc:
+          "On a new, unsuppressed GET_ERROR fault, report it and latch the active " <>
+            "arm session in BB Safety's :error state. :report only emits the notification. " <>
+            "Transport failure and prolonged feedback loss always latch an active session."
+      ],
       error_report_grace_ms: [
         type: :non_neg_integer,
-        default: 3_000,
+        default: 0,
         doc:
-          "Milliseconds after arming during which polled error codes are tracked " <>
-            "but not forwarded to `BB.Safety.report_error/3`. Prevents the " <>
-            "clean-error → transient-zero → re-detect feedback loop that causes " <>
-            "flapping auto-disarm cycles when a persistent hardware fault returns " <>
-            "immediately after clearing."
+          "After auto-clear, suppress fault notification and latching for this many " <>
+            "milliseconds. The next poll rechecks persistent faults. Zero disables suppression."
       ],
       ignore_error_codes: [
         type: {:list, :non_neg_integer},
         default: [],
         doc:
-          "Error codes that are logged as warnings but never forwarded to " <>
-            "`BB.Safety.report_error/3`. Useful for persistent conditions " <>
-            "(e.g., `[11]` to suppress a recurring linear-track servo fault) " <>
-            "that would otherwise trigger continuous auto-disarm cycles."
+          "Codes visible in ArmStatus but excluded from fault notification and latching."
       ]
     ]
 
@@ -203,6 +210,8 @@ defmodule BB.Ufactory.Controller do
   alias BB.Message.Sensor.JointState
   alias BB.StateMachine.Transition
   alias BB.Ufactory.Accessory
+  alias BB.Ufactory.ArmSession
+  alias BB.Ufactory.CommandSocket
   alias BB.Ufactory.Message.ArmStatus
   alias BB.Ufactory.Message.CartesianPose
   alias BB.Ufactory.Message.Wrench
@@ -305,7 +314,7 @@ defmodule BB.Ufactory.Controller do
         await_motors_disabled(socket, joints, rest, deadline)
 
       {:more} ->
-        with {:ok, data} <- receive_before(socket, deadline) do
+        with {:ok, data} <- CommandSocket.receive_before(socket, deadline) do
           await_motors_disabled(socket, joints, buffer <> data, deadline)
         end
 
@@ -332,7 +341,7 @@ defmodule BB.Ufactory.Controller do
   defp confirm_disarm(socket, <<transaction::16, _::32, register, _::binary>>, action) do
     deadline = System.monotonic_time(:millisecond) + @disarm_response_timeout_ms
 
-    case {action, receive_response(socket, transaction, register, <<>>, deadline)} do
+    case {action, CommandSocket.receive_response(socket, transaction, register, <<>>, deadline)} do
       {_, {:ok, status, _}} when (status &&& 0x48) == 0 ->
         :ok
 
@@ -356,39 +365,10 @@ defmodule BB.Ufactory.Controller do
 
     with :ok <- :gen_tcp.send(socket, Protocol.build_frame(1, register, <<>>)),
          {:ok, status, <<4>>} when (status &&& 0x08) == 0 <-
-           receive_response(socket, 1, register, <<>>, deadline) do
+           CommandSocket.receive_response(socket, 1, register, <<>>, deadline) do
       :ok
     else
       readback -> {:error, {:stop_unconfirmed, stop_response, readback}}
-    end
-  end
-
-  defp receive_response(socket, transaction, register, buffer, deadline) do
-    case Protocol.parse_response(buffer) do
-      {:ok, {^register, status, params}, _rest}
-      when binary_part(buffer, 0, 2) == <<transaction::16>> ->
-        {:ok, status, params}
-
-      {:ok, _, rest} ->
-        receive_response(socket, transaction, register, rest, deadline)
-
-      {:more} ->
-        with {:ok, data} <- receive_before(socket, deadline) do
-          receive_response(socket, transaction, register, buffer <> data, deadline)
-        end
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp receive_before(socket, deadline) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    if remaining <= 0 do
-      {:error, :timeout}
-    else
-      :gen_tcp.recv(socket, 0, remaining)
     end
   end
 
@@ -411,6 +391,7 @@ defmodule BB.Ufactory.Controller do
     # Subscribe before reconnecting. An arm transition can arrive while a
     # replacement controller is opening its sockets and verifying configuration.
     BB.subscribe(bb.robot, [:state_machine])
+    blocked_epoch = ArmSession.fence_restart(bb, host, port)
 
     charlist_host = String.to_charlist(host)
     tcp_opts = [:binary, active: false, packet: :raw, send_timeout: 500, send_timeout_close: true]
@@ -422,6 +403,7 @@ defmodule BB.Ufactory.Controller do
          {:ok, report_socket} <-
            ReportStream.connect(charlist_host, report_port, @connect_timeout_ms) do
       ets = create_ets(bb.robot, controller_name, model_config.joints)
+      :ets.insert(ets, {:endpoint, {host, port}})
 
       BB.Safety.register(__MODULE__,
         robot: bb.robot,
@@ -439,7 +421,7 @@ defmodule BB.Ufactory.Controller do
       # control loop holds its configured rate rather than drifting by each
       # tick's processing time, and overruns surface as [:bb, :loop, :tick]
       # :skipped telemetry instead of a silent backlog of stale ticks.
-      loop = bb |> Loop.new(clock: {:rate, loop_hz}) |> Loop.arm()
+      loop = bb |> Loop.new(clock: {:rate, loop_hz}, label: :joint_control) |> Loop.arm()
 
       Process.send_after(self(), :heartbeat, heartbeat_interval_ms)
 
@@ -473,8 +455,10 @@ defmodule BB.Ufactory.Controller do
         feedback_loss_fatal_ms: Keyword.get(opts, :feedback_loss_fatal_ms, 3_000),
         arm_frames: Accessory.registrations(bb.robot, controller_name),
         arm_epoch: nil,
+        blocked_epoch: blocked_epoch,
+        hardware_fault_action: Keyword.get(opts, :hardware_fault_action, :latch),
         auto_clear_errors: Keyword.get(opts, :auto_clear_errors, true),
-        error_report_grace_ms: Keyword.get(opts, :error_report_grace_ms, 3_000),
+        error_report_grace_ms: Keyword.get(opts, :error_report_grace_ms, 0),
         error_report_grace_until: nil,
         ignore_error_codes: Keyword.get(opts, :ignore_error_codes, []),
         # Hardware config opts — read once during apply_hardware_config/1
@@ -619,7 +603,7 @@ defmodule BB.Ufactory.Controller do
 
   def handle_info(:heartbeat, state) do
     with {:ok, state} <- send_command(Protocol.heartbeat(), state),
-         {:ok, state} <- request(Protocol.cmd_get_error(0), :poll, @response_timeout_ms, state) do
+         {:ok, state} <- request(Protocol.cmd_get_error(0), {:poll, state.arm_epoch}, @response_timeout_ms, state) do
       {:noreply, state}
     else
       {:fatal, reason, state} -> cmd_socket_fatal(reason, state)
@@ -629,37 +613,46 @@ defmodule BB.Ufactory.Controller do
   # ── State machine subscription ─────────────────────────────────────────────────
 
   def handle_info(
-        {:bb, [:state_machine], %Message{payload: %Transition{to: :armed}}},
+        {:bb, [:state_machine], %Message{payload: %Transition{from: :disarmed, to: :armed}}},
         state
       ) do
     case BB.Safety.epoch(state.bb.robot) do
-      {:ok, epoch} when epoch == state.arm_epoch ->
+      {:ok, epoch} when epoch == state.arm_epoch or epoch == state.blocked_epoch ->
         {:noreply, state}
 
       {:ok, epoch} ->
         case arm_init_sequence(state, epoch) do
-          {:ok, state} -> {:noreply, %{state | arm_epoch: epoch}}
-          {:inactive, state} -> {:noreply, %{state | arm_epoch: nil}}
-          {:fatal, reason, state} -> cmd_socket_fatal(reason, state)
+          {:ok, state} -> {:noreply, ArmSession.ready(state, epoch)}
+          {:inactive, state} -> {:noreply, ArmSession.close(state)}
+          {:fatal, reason, state} -> cmd_socket_fatal(reason, %{state | arm_epoch: epoch})
         end
 
       :error ->
-        {:noreply, %{state | arm_epoch: nil}}
+        {:noreply, ArmSession.close(state)}
     end
   end
 
-  def handle_info({:bb, [:state_machine], %Message{payload: %Transition{}}}, state) do
+  # Safety and Robot.Runtime share this topic. Only the safety edges
+  # revoke an arm epoch. In particular a custom pre-disarm command may
+  # still need to move the arm before starting the hardware disarm.
+  def handle_info(
+        {:bb, [:state_machine], %Message{payload: %Transition{from: from, to: to}}},
+        state
+      ) when from in [:armed, :disarming] and to in [:disarming, :disarmed, :error] do
     frame =
       case state.disarm_action do
         :stop -> Protocol.cmd_stop(state.txn_id)
         :hold -> Protocol.cmd_enable(state.txn_id, false)
       end
 
-    case send_command(frame, %{state | arm_epoch: nil}) do
+    case send_command(frame, ArmSession.close(state)) do
       {:ok, state} -> {:noreply, state}
       {:fatal, reason, state} -> cmd_socket_fatal(reason, state)
     end
   end
+
+  def handle_info({:bb, [:state_machine], %Message{payload: %Transition{}}}, state),
+    do: {:noreply, state}
 
   # Catch-all: `use BB.Controller` only injects a default handle_info when the
   # module defines none, so without this clause any unexpected message shape
@@ -900,7 +893,7 @@ defmodule BB.Ufactory.Controller do
     deadline = System.monotonic_time(:millisecond) + @response_timeout_ms
 
     with :ok <- :gen_tcp.send(state.cmd_socket, frame),
-         {:ok, status, params} <- receive_response(state.cmd_socket, id, register, <<>>, deadline) do
+         {:ok, status, params} <- CommandSocket.receive_response(state.cmd_socket, id, register, <<>>, deadline) do
       if (status &&& 0x48) == 0 do
         {:ok, params, %{state | txn_id: next_txn(id)}}
       else
@@ -927,11 +920,8 @@ defmodule BB.Ufactory.Controller do
     )
   end
 
-  # The robot module and controller name come from the robot definition, so
-  # this creates one name per configured controller and reuses it on restart.
-  # sobelow_skip ["DOS.ModuleConcat"]
   defp create_ets(robot, controller_name, joint_count) do
-    table_name = Module.concat([robot, "Controller", controller_name])
+    table_name = ArmSession.table_name(robot, controller_name)
 
     # Always hand out the NAME, not a tid: actuators cache this handle, and
     # name-based access survives a controller crash-restart (the restarted
@@ -950,6 +940,7 @@ defmodule BB.Ufactory.Controller do
 
     # Arm-level row
     :ets.insert(ets, {:arm, 0, 0, nil})
+    :ets.insert(ets, {:arm_epoch, nil})
 
     ets
   end
@@ -1052,8 +1043,7 @@ defmodule BB.Ufactory.Controller do
 
   # A dead report link must not leave the robot armed and blind indefinitely:
   # after feedback_loss_fatal_ms of continuous staleness with motion pending,
-  # stop the controller so bb's supervision and safety escalation take over —
-  # the same recovery path as a dead command socket.
+  # latch the session before handing reconnection to supervision.
   defp feedback_loss_fatal(state) do
     error =
       ConnectionError.exception(
@@ -1068,7 +1058,7 @@ defmodule BB.Ufactory.Controller do
     )
 
     BB.Safety.report_error(state.bb.robot, state.bb.path, error)
-    {:stop, error, state}
+    {:stop, error, ArmSession.fault(state)}
   end
 
   defp log_move_skip_once(%{move_skip_logged: true} = state), do: state
@@ -1228,9 +1218,10 @@ defmodule BB.Ufactory.Controller do
     end
   end
 
-  defp finish_request(:poll, result, state) do
+  defp finish_request({:poll, epoch}, result, state) do
     Process.send_after(self(), :heartbeat, state.heartbeat_interval_ms)
-    update_polled_status(result, state)
+    # A reply from before the last arm/clear cannot fault the new session.
+    if epoch == state.arm_epoch, do: update_polled_status(result, state), else: state
   end
 
   defp finish_request(from, result, state) do
@@ -1287,7 +1278,8 @@ defmodule BB.Ufactory.Controller do
           )
 
         BB.Safety.report_error(state.bb.robot, state.bb.path, error)
-        %{state | last_error_code: error_code}
+        state = %{state | last_error_code: error_code}
+        if state.hardware_fault_action == :latch, do: ArmSession.fault(state), else: state
     end
   end
 
@@ -1407,10 +1399,10 @@ defmodule BB.Ufactory.Controller do
     end
   end
 
-  # Logs, reports the failure to BB.Safety (triggering disarm escalation), and
+  # Report the failure, explicitly fence the hardware session, and
   # returns the exception to use as the GenServer stop reason.
   defp fatal_stop_reason(reason, state) do
-    for {_id, %{receiver: from}} <- state.pending, from != :poll do
+    for {_id, %{receiver: from}} <- state.pending, not match?({:poll, _}, from) do
       GenServer.reply(from, {:error, reason})
     end
 
@@ -1422,6 +1414,7 @@ defmodule BB.Ufactory.Controller do
     )
 
     BB.Safety.report_error(state.bb.robot, state.bb.path, error)
+    ArmSession.fault(state)
     error
   end
 
