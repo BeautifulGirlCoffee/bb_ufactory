@@ -239,6 +239,8 @@ defmodule BB.Ufactory do
   `{:bb, :command_rejected, actuator, id, reason}`. Supply a `command_id`
   reference or use the generated one. Neither delivery confirms physical
   arrival. A timeout leaves delivery uncertain, so do not blindly retry.
+  If the robot registry or actuator is absent, both modes return
+  `{:error, %BB.Error.State.ActuatorNotRunning{}}`.
   """
   @spec move_cartesian(module(), atom(), keyword(), keyword()) ::
           {:ok, :accepted | reference()} | {:error, term()}
@@ -269,7 +271,15 @@ defmodule BB.Ufactory do
     end)
   end
 
-  defp deliver(robot, actuator, message, :direct) do
+  # Registry raises for an absent table before startup and during
+  # shutdown. Keep the rescue local to delivery, after validation.
+  defp deliver(robot, actuator, message, mode) do
+    send_cartesian(robot, actuator, message, mode)
+  rescue
+    ArgumentError -> not_running(robot, actuator)
+  end
+
+  defp send_cartesian(robot, actuator, message, :direct) do
     if BB.Process.whereis(robot, actuator) == :undefined do
       not_running(robot, actuator)
     else
@@ -280,7 +290,7 @@ defmodule BB.Ufactory do
     end
   end
 
-  defp deliver(robot, actuator, message, :call) do
+  defp send_cartesian(robot, actuator, message, :call) do
     BB.call(robot, actuator, {:command, message}, 5_000)
   catch
     :exit, {:timeout, _} ->

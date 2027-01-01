@@ -117,6 +117,16 @@ defmodule BB.Ufactory.FeedbackTest do
     shutdown_robot(peer)
   end
 
+  test "both Cartesian delivery modes handle an absent robot registry" do
+    robot = __MODULE__.Stopped
+
+    for delivery <- [:call, :direct] do
+      assert {:error,
+              %ActuatorNotRunning{robot: ^robot, actuator: :cartesian, command: CartesianMove}} =
+               Ufactory.move_cartesian(robot, :cartesian, @pose, delivery: delivery)
+    end
+  end
+
   test "direct Cartesian delivery returns a correlated driver refusal without feedback" do
     %{robot: robot} = peer = start_robot(__MODULE__.Direct)
     arm(robot, peer.cmd)
