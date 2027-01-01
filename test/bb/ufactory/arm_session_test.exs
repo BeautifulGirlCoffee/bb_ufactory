@@ -155,6 +155,57 @@ defmodule BB.Ufactory.ArmSessionTest do
     shutdown_with_accessories(peer, cmd)
   end
 
+  test "a stalled controller leaves time for independent accessory disables and drops late writes" do
+    extra =
+      quote do
+        sensors do
+          sensor :wrench, {BB.Ufactory.Sensor.ForceTorque, controller: :xarm}
+        end
+      end
+
+    %{listener: listener, robot: robot, cmd: cmd} =
+      peer = start_robot(__MODULE__.Stalled, [gripper: true, linear_track: true], extra)
+
+    <<_::48, enable_ft, _::binary>> = Protocol.cmd_ft_sensor_enable(0, true)
+    assert {^enable_ft, _} = await_frame(cmd, [enable_ft])
+    arm(robot, cmd)
+    for _ <- 1..4, do: assert({_, _} = await_frame(cmd, [0x7C, enable_ft]))
+
+    controller = BB.Process.whereis(robot, :xarm)
+    :ok = :sys.suspend(controller)
+
+    try do
+      disarm = Task.async(fn -> BB.Safety.disarm(robot) end)
+      acknowledge_stop(listener)
+      writes = for _ <- 1..2, do: confirm_independent_disable(listener)
+
+      expected = [
+        Protocol.cmd_gripper_enable(0, false),
+        Protocol.cmd_linear_track_enable(0, false)
+      ]
+
+      assert Enum.sort(writes) == Enum.sort(Enum.map(expected, &wire_payload/1))
+      assert :ok = Task.await(disarm, 2_000)
+    after
+      :ok = :sys.resume(controller)
+    end
+
+    # The original controller may send safety stops on resume, but its
+    # expired accessory calls must not disable hardware in the next epoch.
+    :sys.get_state(controller)
+    assert :timeout = await_frame(cmd, [0x7C, enable_ft], 50)
+    shutdown_with_accessories(peer, cmd)
+  end
+
+  defp confirm_independent_disable(listener) do
+    {:ok, socket} = :gen_tcp.accept(listener, 2_000)
+    assert {0x7C, payload} = await_frame(socket, [0x7C])
+    echo = binary_part(payload, 0, 7)
+    :ok = :gen_tcp.send(socket, Protocol.build_frame(0, 0x7C, <<0, echo::binary>>))
+    :gen_tcp.close(socket)
+    payload
+  end
+
   test "report processing and ticks proceed while a heartbeat poll is unanswered" do
     %{listener: listener, report: report, cmd: cmd, robot: robot} =
       peer = start_robot(__MODULE__.Polling)

@@ -47,6 +47,10 @@ defmodule BB.Ufactory.Controller do
   The `disarm/1` safety callback opens a **fresh** TCP connection so it can
   request the configured action even if the GenServer process has crashed.
   It returns an error to BB if the operation cannot be confirmed.
+
+  Killing the BB safety process can bypass its callbacks. A still-armed
+  driver makes a final unconfirmed attempt on its own socket when the
+  supervisor shuts it down. Verify the hardware after such a failure.
   """
 
   use BB.Controller,
@@ -323,12 +327,11 @@ defmodule BB.Ufactory.Controller do
     end
   end
 
+  defp disarm_frame(:stop), do: Protocol.cmd_stop(0)
+  defp disarm_frame(:hold), do: Protocol.cmd_enable(0, false)
+
   defp send_disarm(socket, action) do
-    frame =
-      case action do
-        :stop -> Protocol.cmd_stop(0)
-        :hold -> Protocol.cmd_enable(0, false)
-      end
+    frame = disarm_frame(action)
 
     with :ok <- :gen_tcp.send(socket, frame),
          :ok <- confirm_disarm(socket, frame, action) do
@@ -469,6 +472,9 @@ defmodule BB.Ufactory.Controller do
       with :ok <- validate_hardware_config(state),
            {:ok, state} <- apply_hardware_config(state),
            :ok <- :inet.setopts(cmd_socket, active: true) do
+        # A lost BB safety controller cannot run its own callbacks. Let
+        # supervisor shutdown reach terminate/2 on the surviving driver.
+        Process.flag(:trap_exit, true)
         {:ok, state}
       else
         {:error, reason} ->
@@ -720,13 +726,7 @@ defmodule BB.Ufactory.Controller do
         state
       )
       when from in [:armed, :disarming] and to in [:disarming, :disarmed, :error] do
-    frame =
-      case state.disarm_action do
-        :stop -> Protocol.cmd_stop(state.txn_id)
-        :hold -> Protocol.cmd_enable(state.txn_id, false)
-      end
-
-    case send_command(frame, ArmSession.close(state)) do
+    case send_command(disarm_frame(state.disarm_action), ArmSession.close(state)) do
       {:ok, state} -> {:noreply, state}
       {:fatal, reason, state} -> cmd_socket_fatal(reason, state)
     end
@@ -734,6 +734,13 @@ defmodule BB.Ufactory.Controller do
 
   def handle_info({:bb, [:state_machine], %Message{payload: %Transition{}}}, state),
     do: {:noreply, state}
+
+  # Keep the linked report reader's original failure semantics even
+  # though we now trap exits for supervisor shutdown.
+  def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, state}
+
+  def handle_info({:EXIT, _pid, reason}, state),
+    do: {:stop, {:linked_process_exit, reason}, ArmSession.fault(state)}
 
   # Catch-all: `use BB.Controller` only injects a default handle_info when the
   # module defines none, so without this clause any unexpected message shape
@@ -769,6 +776,17 @@ defmodule BB.Ufactory.Controller do
           {:fatal, reason, state} ->
             {:stop, fatal_stop_reason(reason, state), {:error, reason}, state}
         end
+    end
+  end
+
+  # GenServer.call timeout does not cancel a message in the mailbox. A
+  # stalled controller may resume after an independent disable or re-arm.
+  def handle_call({:disarm_request, deadline, request}, from, state) do
+    if System.monotonic_time(:millisecond) < deadline and
+         BB.Safety.epoch(state.bb.robot) == :error do
+      handle_call(request, from, state)
+    else
+      {:reply, {:error, :expired_disarm_request}, state}
     end
   end
 
@@ -868,7 +886,8 @@ defmodule BB.Ufactory.Controller do
   # ── terminate ─────────────────────────────────────────────────────────────────
 
   @impl BB.Controller
-  def terminate(_reason, state) do
+  def terminate(reason, state) do
+    if reason == :shutdown and is_integer(state.arm_epoch), do: stop_before_close(state)
     if state[:loop], do: Loop.cancel(state.loop)
     if state[:heartbeat_ref], do: :erlang.cancel_timer(state.heartbeat_ref)
     if state.cmd_socket, do: :gen_tcp.close(state.cmd_socket)
@@ -878,13 +897,39 @@ defmodule BB.Ufactory.Controller do
 
   # ── Private helpers ───────────────────────────────────────────────────────────
 
+  # A :kill of BB.Safety.Controller skips every registered disarm. BB
+  # then shuts down the hardware and starts a disarmed replacement. If
+  # the previous driver is still locally armed, make a final best-effort
+  # write on its live socket. This cannot certify that the hardware stopped.
+  defp stop_before_close(state) do
+    Logger.critical(
+      "Shutting down #{inspect(state.bb.robot)} with an active xArm session. " <>
+        "Attempting an unconfirmed stop. Verify the arm and accessories."
+    )
+
+    frames = [
+      disarm_frame(state.disarm_action),
+      if(state.arm_frames[:gripper], do: Protocol.cmd_gripper_enable(0, false)),
+      if(state.arm_frames[:linear_track], do: Protocol.cmd_linear_track_enable(0, false)),
+      if(state.arm_frames[:force_torque], do: Protocol.cmd_ft_sensor_enable(0, false))
+    ]
+
+    frames
+    |> Enum.reject(&is_nil/1)
+    |> Enum.reduce_while(state, fn frame, acc ->
+      case send_command(frame, acc) do
+        {:ok, next} -> {:cont, next}
+        {:fatal, _, _} -> {:halt, acc}
+      end
+    end)
+  end
+
   # ── Hardware configuration ────────────────────────────────────────────────────
   #
   # Sends persistent arm configuration commands immediately after TCP connections
   # are established. Each helper is a no-op when the corresponding opt is nil/false.
-  # Failures are logged as warnings — a misconfigured offset or load is non-fatal,
-  # and the operator should be alerted rather than preventing the controller from
-  # starting.
+  # Validate every option before the first write. The fence also requires
+  # acknowledgement and readback. The remaining writes log transport errors.
 
   defp validate_hardware_config(state) do
     case Options.hardware(state) do

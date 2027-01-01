@@ -11,6 +11,7 @@ defmodule BB.Ufactory.SafetyTest do
   alias BB.Error.Protocol.Ufactory.HardwareFault
   alias BB.Robot.Runtime
   alias BB.Safety
+  alias BB.Ufactory.Protocol
 
   @moduletag capture_log: true
 
@@ -242,6 +243,34 @@ defmodule BB.Ufactory.SafetyTest do
       assert :ok = disarm_with_ack(peer.robot, peer.listener)
       shutdown_robot(peer)
     end
+  end
+
+  test "abrupt safety process loss still attempts a stop and both accessory disables on shutdown" do
+    %{robot: robot, cmd: cmd} =
+      peer = start_robot(__MODULE__.SafetyLost, gripper: true, linear_track: true)
+
+    arm(robot, cmd)
+    for _ <- 1..3, do: assert({0x7C, _} = await_frame(cmd, [0x7C]))
+    old = BB.Process.whereis(robot, Safety.Controller)
+    Process.exit(old, :kill)
+
+    # No BB safety callback survives :kill. The driver has one last
+    # chance on its original command socket before the supervisor restarts it.
+    assert {0x0C, <<4>>} = await_frame(cmd, [0x0C])
+
+    for frame <- [
+          Protocol.cmd_gripper_enable(0, false),
+          Protocol.cmd_linear_track_enable(0, false)
+        ] do
+      assert {0x7C, wire_payload(frame)} == await_frame(cmd, [0x7C])
+    end
+
+    {:ok, replacement} = :gen_tcp.accept(peer.listener, 2_000)
+    {:ok, _} = :gen_tcp.accept(peer.reports, 2_000)
+    assert BB.Process.whereis(robot, Safety.Controller) != old
+    assert Safety.state(robot) == :disarmed
+    assert :timeout = await_frame(replacement, [0x0B, 0x17, 0x7C], 50)
+    shutdown_with_accessories(peer, replacement)
   end
 
   test "shutdown while armed confirms the independent stop" do

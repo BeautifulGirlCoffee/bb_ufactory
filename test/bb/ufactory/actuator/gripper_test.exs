@@ -312,7 +312,10 @@ defmodule BB.Ufactory.Actuator.GripperTest do
       expected_frame = Protocol.cmd_gripper_enable(0, false)
 
       BB.Process
-      |> expect(:call, fn TestRobot, :xarm, {:send_and_recv, frame} ->
+      |> expect(:call, fn TestRobot,
+                          :xarm,
+                          {:disarm_request, _, {:send_and_recv, frame}},
+                          1_000 ->
         assert frame == expected_frame
         {:ok, {0x7C, 0, binary_part(frame, 7, 7)}, <<>>}
       end)
@@ -338,7 +341,7 @@ defmodule BB.Ufactory.Actuator.GripperTest do
       assert {:ok, _} = Gripper.init(bb: %{robot: TestRobot, path: [:gripper]}, controller: :xarm)
       assert_receive {:disarm, opts}
       :ets.delete(table)
-      BB.Process |> expect(:call, fn _, _, _ -> exit(:noproc) end)
+      BB.Process |> expect(:call, fn _, _, _, _ -> exit(:noproc) end)
       frame = Protocol.cmd_gripper_enable(0, false)
 
       server =
@@ -356,7 +359,7 @@ defmodule BB.Ufactory.Actuator.GripperTest do
     test "does not retry an explicit accessory rejection on a fresh socket" do
       {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
       {:ok, port} = :inet.port(listener)
-      BB.Process |> expect(:call, fn _, _, _ -> {:ok, {0x7C, 0x40, <<>>}, <<>>} end)
+      BB.Process |> expect(:call, fn _, _, _, _ -> {:ok, {0x7C, 0x40, <<>>}, <<>>} end)
 
       assert {:error, %CommandFailed{reason: {:unconfirmed, _}}} =
                Gripper.disarm(
@@ -370,7 +373,10 @@ defmodule BB.Ufactory.Actuator.GripperTest do
 
     test "returns an error even when controller call fails" do
       BB.Process
-      |> expect(:call, fn TestRobot, :xarm, {:send_and_recv, _frame} ->
+      |> expect(:call, fn TestRobot,
+                          :xarm,
+                          {:disarm_request, _, {:send_and_recv, _frame}},
+                          1_000 ->
         {:error, :noproc}
       end)
 
@@ -380,7 +386,10 @@ defmodule BB.Ufactory.Actuator.GripperTest do
 
     test "returns an error even when controller process is down" do
       BB.Process
-      |> expect(:call, fn TestRobot, :xarm, {:send_and_recv, _frame} ->
+      |> expect(:call, fn TestRobot,
+                          :xarm,
+                          {:disarm_request, _, {:send_and_recv, _frame}},
+                          1_000 ->
         raise "process down"
       end)
 

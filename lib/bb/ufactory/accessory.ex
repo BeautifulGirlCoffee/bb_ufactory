@@ -95,7 +95,7 @@ defmodule BB.Ufactory.Accessory do
     controller = Keyword.fetch!(opts, :controller)
     <<_header::binary-7, expected_echo::binary-7, _::binary>> = frame
 
-    result = CommandSocket.call(bb.robot, controller, {:send_and_recv, frame})
+    result = CommandSocket.disarm_call(bb.robot, controller, {:send_and_recv, frame})
 
     case retry_disable(result, opts[:endpoint], frame) do
       {:ok, {0x7C, status, ^expected_echo}, _} when (status &&& 0x48) == 0 -> :ok

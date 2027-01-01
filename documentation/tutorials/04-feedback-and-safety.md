@@ -59,8 +59,18 @@ readiness table.
 BB runs registered disarm callbacks concurrently. The controller requests
 stop on a fresh connection, or disables the motors for `disarm_action: :hold`.
 The latter differs from an actuator's per-joint Hold. Gripper and track
-disable writes require an RS485 echo. A transport failure can be retried on
-an independent socket. The F/T disable is best effort.
+disable writes require an RS485 echo. The driver gives its controller one
+second to respond, leaving time within BB's default five-second callback
+timeout for an independent connection if the transport fails. Expired
+requests are discarded when the controller resumes. The F/T disable is
+best effort.
+
+An abrupt kill of the BB safety process bypasses its callbacks. If the
+driver is still armed when its supervisor stops it, the driver attempts
+the configured disarm and accessory disables on the existing socket.
+Those final writes are unconfirmed. They require a surviving driver,
+socket and VM. A replacement robot starts disarmed in software. Verify
+the physical system separately after any such failure.
 
 Call `BB.Safety.disarm/1` when finished. If disarm fails or BB latches
 `:error`, treat the physical state as unconfirmed. Investigate the reported

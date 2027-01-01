@@ -53,6 +53,7 @@ defmodule BB.Ufactory.Sensor.ForceTorque do
   require Logger
 
   alias BB.Ufactory.Accessory
+  alias BB.Ufactory.CommandSocket
   alias BB.Ufactory.Message.Wrench
   alias BB.Ufactory.Protocol
 
@@ -112,12 +113,7 @@ defmodule BB.Ufactory.Sensor.ForceTorque do
     controller = Keyword.fetch!(opts, :controller)
     frame = Protocol.cmd_ft_sensor_enable(0, false)
 
-    try do
-      BB.Process.call(bb.robot, controller, {:send_command, frame})
-    catch
-      _, _ -> :ok
-    end
-
+    _ = CommandSocket.disarm_call(bb.robot, controller, {:send_command, frame})
     :ok
   end
 

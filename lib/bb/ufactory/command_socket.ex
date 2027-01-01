@@ -12,7 +12,24 @@ defmodule BB.Ufactory.CommandSocket do
   @doc "Returns a driver error if the controller disappears during a call."
   @spec call(module(), atom(), term()) :: term()
   def call(robot, controller, request) do
-    BB.Process.call(robot, controller, request)
+    safe_call(fn -> BB.Process.call(robot, controller, request) end)
+  end
+
+  # BB allows five seconds by default for each disarm callback. Leave
+  # time to establish a fresh connection and verify an RS485 echo even
+  # if the controller is alive but no longer processing its mailbox.
+  @disarm_call_timeout 1_000
+
+  @doc "Bounds a controller disable request and stamps its mailbox expiry."
+  @spec disarm_call(module(), atom(), term()) :: term()
+  def disarm_call(robot, controller, request) do
+    deadline = System.monotonic_time(:millisecond) + @disarm_call_timeout
+    message = {:disarm_request, deadline, request}
+    safe_call(fn -> BB.Process.call(robot, controller, message, @disarm_call_timeout) end)
+  end
+
+  defp safe_call(fun) do
+    fun.()
   rescue
     error in [ArgumentError, RuntimeError] -> {:error, {:controller_unavailable, error}}
   catch
