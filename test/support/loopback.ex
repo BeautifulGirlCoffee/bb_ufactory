@@ -39,6 +39,13 @@ defmodule BB.Ufactory.Loopback do
       end
     )
 
+    # The ports are embedded in this test's module. Release it after the
+    # supervised robot stops so an ExUnit repeat can define it on new ports.
+    ExUnit.Callbacks.on_exit(fn ->
+      :code.delete(robot)
+      :code.soft_purge(robot)
+    end)
+
     start_supervised!({robot, []})
     {:ok, cmd} = :gen_tcp.accept(listener, 1_000)
     {:ok, report} = :gen_tcp.accept(reports, 1_000)

@@ -4,129 +4,154 @@
 
 defmodule Mix.Tasks.BbUfactory.SimTest do
   use ExUnit.Case, async: false
-  use Mimic
 
   import ExUnit.CaptureIO
 
-  alias BB.Ufactory.Simulator
+  alias BB.Ufactory.Simulator.CLI
   alias Mix.Tasks.BbUfactory.Sim
 
-  @moduletag :tmp_dir
-
-  # Under coverage Mimic copies eagerly. Wait for this synchronous suite
-  # so the async API tests inspect the unmodified simulator module.
-  setup_all do
-    Mimic.copy(Simulator)
+  defmodule Ready do
+    def wait_until_ready(timeout: 90_000), do: :ok
+    def available?, do: true
   end
 
-  setup :verify_on_exit!
-
-  setup %{tmp_dir: dir} do
-    # The test executable is the only command on PATH. Even a failing test
-    # cannot invoke the host Docker daemon or remove a developer's simulator.
-    docker = Path.join(dir, "docker")
-    path = System.fetch_env!("PATH")
-    on_exit(fn -> System.put_env("PATH", path) end)
-    System.put_env("PATH", dir)
-    stub_docker(docker, "exit 0")
-    %{docker: docker}
+  defmodule Booting do
+    def wait_until_ready(timeout: 90_000), do: {:error, :timeout}
+    def available?, do: false
   end
 
-  defp stub_docker(path, response) do
-    File.write!(path, """
-    #!/bin/sh
-    printf '%s\\n' "$*" >> "$0.calls"
-    #{response}
-    """)
-
-    File.chmod!(path, 0o700)
+  # Record the actual argument lists with no shell, Docker daemon, module
+  # replacement or global environment changes.
+  defp docker(replies \\ %{}) do
+    fn [command | _] = args ->
+      send(self(), {:docker, args})
+      Map.get(replies, command, {"", 0})
+    end
   end
 
-  defp docker_calls(docker) do
-    (docker <> ".calls") |> File.read!() |> String.split("\n", trim: true)
+  defp calls do
+    receive do
+      {:docker, args} -> [args | calls()]
+    after
+      0 -> []
+    end
   end
 
-  test "rejects unknown operations and models before removing any container", %{docker: docker} do
-    assert_raise Mix.Error, ~r/Usage:/, fn -> Sim.run(["restart"]) end
-    assert_raise Mix.Error, ~r/Unknown model/, fn -> Sim.run(["start", "unknown"]) end
-    assert_raise OptionParser.ParseError, fn -> Sim.run(["start", "--unknown"]) end
-    refute File.exists?(docker <> ".calls")
+  test "rejects unknown operations and models before removing any container" do
+    assert_raise Mix.Error, ~r/Usage:/, fn -> CLI.run(["restart"], docker(), Ready) end
+
+    assert_raise Mix.Error, ~r/Unknown model/, fn ->
+      CLI.run(["start", "unknown"], docker(), Ready)
+    end
+
+    assert_raise OptionParser.ParseError, fn -> Sim.run(["--unknown"]) end
+    assert calls() == []
   end
 
-  test "starts the default xarm6 only after clearing the previous container", %{docker: docker} do
-    stub_docker(docker, ~s(if [ "$1" = "rm" ]; then exit 1; fi))
-    expect(Simulator, :wait_until_ready, fn [timeout: 90_000] -> :ok end)
-    output = capture_io(fn -> Sim.run(["start"]) end)
+  test "starts the default xarm6 even if there is no previous container" do
+    runner = docker(%{"rm" => {"not found", 1}})
+    output = capture_io(fn -> CLI.run(["start"], runner, Ready) end)
 
     assert [
-             "rm -f bb_ufactory_sim",
-             run,
-             "exec -d bb_ufactory_sim /xarm_scripts/xarm_start.sh 6 6"
-           ] =
-             docker_calls(docker)
+             ["rm", "-f", "bb_ufactory_sim"],
+             ["run", "-dit", "--platform", "linux/amd64", "--name", "bb_ufactory_sim" | flags],
+             ["exec", "-d", "bb_ufactory_sim", "/xarm_scripts/xarm_start.sh", "6", "6"]
+           ] = calls()
 
-    assert run =~ "run -dit --platform linux/amd64 --name bb_ufactory_sim "
-    assert run =~ "-p 502:502"
-    assert run =~ "-p 30003:30003"
-    assert String.ends_with?(run, "danielwang123321/uf-ubuntu-docker")
+    expected_ports =
+      for port <- ~w(18333 502 503 504 30000 30001 30002 30003),
+          arg <- ["-p", "#{port}:#{port}"],
+          do: arg
+
+    assert flags == expected_ports ++ ["danielwang123321/uf-ubuntu-docker"]
+
     assert output =~ "Simulator ready (xarm6)"
   end
 
-  for {model, args} <- [{"xarm5", "5 5"}, {"xarm7", "7 7"}, {"lite6", "6 9"}, {"xarm850", "6 12"}] do
-    test "selects #{model} firmware with a custom name and image", %{docker: docker} do
-      expect(Simulator, :wait_until_ready, fn [timeout: 90_000] -> :ok end)
+  for {model, args} <- [
+        {"xarm5", ~w(5 5)},
+        {"xarm7", ~w(7 7)},
+        {"lite6", ~w(6 9)},
+        {"xarm850", ~w(6 12)}
+      ] do
+    test "selects #{model} firmware with a custom name and image" do
       model = unquote(model)
+      args = unquote(args)
 
       output =
         capture_io(fn ->
-          Sim.run(["start", model, "--name", "my-arm", "--image", "local:sim"])
+          CLI.run(["start", model, "--name", "my-arm", "--image", "local:sim"], docker(), Ready)
         end)
 
-      assert ["rm -f my-arm", run, exec] = docker_calls(docker)
-      assert run =~ "--name my-arm "
-      assert String.ends_with?(run, "local:sim")
-      assert exec == "exec -d my-arm /xarm_scripts/xarm_start.sh " <> unquote(args)
+      assert [
+               ["rm", "-f", "my-arm"],
+               ["run", "-dit", "--platform", "linux/amd64", "--name", "my-arm" | flags],
+               ["exec", "-d", "my-arm", "/xarm_scripts/xarm_start.sh" | ^args]
+             ] = calls()
+
+      assert List.last(flags) == "local:sim"
       assert output =~ "SIM_MODEL=#{model} mix test --include simulator"
     end
   end
 
   test "reports firmware readiness failure after successful container startup" do
-    expect(Simulator, :wait_until_ready, fn [timeout: 90_000] -> {:error, :timeout} end)
-
     capture_io(fn ->
       assert_raise Mix.Error, ~r/Firmware did not become ready within 90s/, fn ->
-        Sim.run(["start"])
+        CLI.run(["start"], docker(), Booting)
       end
     end)
   end
 
-  test "preserves Docker diagnostics and never starts firmware after run fails", %{docker: docker} do
-    stub_docker(docker, ~S(if [ "$1" = "run" ]; then echo 'image unavailable' >&2; exit 125; fi))
+  test "preserves Docker diagnostics and never starts firmware after run fails" do
+    runner = docker(%{"run" => {"image unavailable", 125}})
 
     assert_raise Mix.Error, ~r/docker run .*exit 125.*image unavailable/s, fn ->
-      Sim.run(["start"])
+      CLI.run(["start"], runner, Ready)
     end
 
-    assert ["rm -f bb_ufactory_sim", "run " <> _] = docker_calls(docker)
-    File.rm!(docker)
-    assert_raise Mix.Error, ~r/docker CLI was not found/, fn -> Sim.run(["status"]) end
+    assert [["rm", "-f", "bb_ufactory_sim"], ["run" | _]] = calls()
   end
 
-  test "distinguishes a missing container from a booting or ready controller", %{docker: docker} do
-    assert capture_io(fn -> Sim.run(["status"]) end) =~ "Container: not running"
-    stub_docker(docker, "echo container-id")
-    expect(Simulator, :available?, fn -> false end)
-    expect(Simulator, :available?, fn -> true end)
-    assert capture_io(fn -> Sim.run(["status"]) end) =~ "Firmware: NOT ready"
-    assert capture_io(fn -> Sim.run(["status"]) end) =~ "Firmware: ready"
+  test "only a missing Docker executable triggers the installation hint" do
+    assert_raise Mix.Error, ~r/docker CLI was not found/, fn ->
+      CLI.run(["status"], fn _ -> :erlang.error(:enoent) end, Ready)
+    end
+
+    error =
+      assert_raise ErlangError, fn ->
+        CLI.run(["status"], fn _ -> :erlang.error(:eacces) end, Ready)
+      end
+
+    assert error.original == :eacces
   end
 
-  test "requests recent logs and handles repeated stops", %{docker: docker} do
-    stub_docker(docker, "echo 'boot complete'")
-    assert capture_io(fn -> Sim.run(["logs", "--name", "my-arm"]) end) == "boot complete\n"
-    assert capture_io(fn -> Sim.run(["stop", "--name", "my-arm"]) end) =~ "my-arm removed"
-    stub_docker(docker, "exit 1")
-    assert capture_io(fn -> Sim.run(["stop", "--name", "my-arm"]) end) =~ "my-arm was not running"
-    assert docker_calls(docker) == ["logs --tail 200 my-arm", "rm -f my-arm", "rm -f my-arm"]
+  test "distinguishes a missing container from a booting or ready controller" do
+    assert capture_io(fn -> CLI.run(["status"], docker(), Ready) end) =~ "Container: not running"
+    assert calls() == [["ps", "-q", "-f", "name=^bb_ufactory_sim$"]]
+
+    runner = docker(%{"ps" => {"container-id\n", 0}})
+    assert capture_io(fn -> CLI.run(["status"], runner, Booting) end) =~ "Firmware: NOT ready"
+    assert capture_io(fn -> CLI.run(["status"], runner, Ready) end) =~ "Firmware: ready"
+  end
+
+  test "requests recent logs and handles repeated stops" do
+    runner = docker(%{"logs" => {"boot complete\n", 0}})
+
+    assert capture_io(fn -> CLI.run(["logs", "--name", "my-arm"], runner, Ready) end) ==
+             "boot complete\n"
+
+    assert calls() == [["logs", "--tail", "200", "my-arm"]]
+
+    assert capture_io(fn -> CLI.run(["stop", "--name", "my-arm"], runner, Ready) end) =~
+             "my-arm removed"
+
+    assert calls() == [["rm", "-f", "my-arm"]]
+
+    missing = docker(%{"rm" => {"not found", 1}})
+
+    assert capture_io(fn -> CLI.run(["stop", "--name", "my-arm"], missing, Ready) end) =~
+             "my-arm was not running"
+
+    assert calls() == [["rm", "-f", "my-arm"]]
   end
 end

@@ -193,7 +193,7 @@ The library uses BB's:
 
 ### Testing
 
-Tests use Mimic to mock `BB`, `BB.Process`, `BB.Robot`, `BB.Safety` and the simulator CLI's `BB.Ufactory.Simulator`. Actuator
+Tests use Mimic to mock `BB`, `BB.Process`, `BB.Robot`, and `BB.Safety`. Actuator
 commands are delivered by `BB.Actuator.Server` to `handle_command/2` (bb >= 0.23) —
 unit tests call `handle_command/2` on the callback module directly. Hardware tests
 are tagged `@tag :hardware` and excluded from `mix test` by default. Test support modules
@@ -205,6 +205,7 @@ Test files mirror the `lib/` structure:
 - `test/bb/ufactory/estimator_integration_test.exs` — BB reactions and health transitions
 - `test/bb/ufactory/controller*_test.exs` — controller lifecycle, feedback and setup, with shared helpers in `test/support/controller_case.ex`
 - `test/plumbline/` — public API contracts and named behavior cases specified in `standard.exs`
+- `test/mix/tasks/` — simulator CLI using isolated Docker and readiness callbacks
 - `test/perf/` and `test/examples/` — report load and benchmark checks and executable offline examples
 - `test/bb/ufactory/protocol_test.exs` — frame encoding/parsing
 - `test/bb/ufactory/report_test.exs` — report frame parsing
