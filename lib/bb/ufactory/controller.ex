@@ -204,7 +204,6 @@ defmodule BB.Ufactory.Controller do
   require Logger
 
   alias BB.Error.Protocol.Ufactory.CommandFailed
-  alias BB.Error.Protocol.Ufactory.CommandRejected
   alias BB.Error.Protocol.Ufactory.ConnectionError
   alias BB.Error.Protocol.Ufactory.HardwareFault
   alias BB.Loop
@@ -214,7 +213,9 @@ defmodule BB.Ufactory.Controller do
   alias BB.Ufactory.Accessory
   alias BB.Ufactory.ArmSession
   alias BB.Ufactory.CommandSocket
+  alias BB.Ufactory.Disarm
   alias BB.Ufactory.FeedbackHealth
+  alias BB.Ufactory.HardwareConfig
   alias BB.Ufactory.Message.ArmStatus
   alias BB.Ufactory.Message.CartesianPose
   alias BB.Ufactory.Message.Wrench
@@ -234,8 +235,6 @@ defmodule BB.Ufactory.Controller do
 
   # ── Safety callback ─────────────────────────────────────────────────────────
 
-  @disarm_response_timeout_ms 500
-  @normal_report_port 30_001
   @response_timeout_ms 500
   @move_cart Registers.move_cart()
 
@@ -245,135 +244,7 @@ defmodule BB.Ufactory.Controller do
   BB Safety even when the controller process is unavailable.
   """
   @impl BB.Controller
-  def disarm(opts) do
-    host = Keyword.fetch!(opts, :host)
-    port = Keyword.get(opts, :port, 502)
-    action = Keyword.get(opts, :disarm_action, :stop)
-
-    case :gen_tcp.connect(
-           String.to_charlist(host),
-           port,
-           [:binary, active: false],
-           @connect_timeout_ms
-         ) do
-      {:ok, socket} ->
-        result =
-          try do
-            send_disarm(socket, action)
-          after
-            :gen_tcp.close(socket)
-          end
-
-        finish_disarm(result, action, host, opts)
-
-      {:error, reason} ->
-        CommandFailed.reply(:disarm, {:connect, reason})
-    end
-  end
-
-  defp finish_disarm({:error, %CommandFailed{reason: reason}}, :hold, host, opts) do
-    case verify_motors_disabled(host, opts) do
-      :ok -> :ok
-      {:error, readback} -> CommandFailed.reply(:disarm, {:hold_unconfirmed, reason, readback})
-    end
-  end
-
-  defp finish_disarm(result, _action, _host, _opts), do: result
-
-  # Some firmware does not acknowledge MOTION_EN. Read the motor-enable bits
-  # from a fresh normal-report connection, independent of the controller.
-  defp verify_motors_disabled(host, opts) do
-    port = Keyword.get(opts, :normal_report_port, @normal_report_port)
-    joints = Model.joint_count(Keyword.get(opts, :model, :xarm6))
-    deadline = System.monotonic_time(:millisecond) + @disarm_response_timeout_ms
-
-    case :gen_tcp.connect(
-           String.to_charlist(host),
-           port,
-           [:binary, active: false],
-           @disarm_response_timeout_ms
-         ) do
-      {:ok, socket} ->
-        try do
-          await_motors_disabled(socket, joints, <<>>, deadline)
-        after
-          :gen_tcp.close(socket)
-        end
-
-      {:error, reason} ->
-        {:error, {:report_connect, reason}}
-    end
-  end
-
-  defp await_motors_disabled(socket, joints, buffer, deadline) do
-    case Report.parse_report(buffer, :normal) do
-      {:ok, %{mtable: enabled}, rest} ->
-        if Enum.all?(Enum.take(enabled, joints), &(&1 == 0)) do
-          :ok
-        else
-          await_motors_disabled(socket, joints, rest, deadline)
-        end
-
-      {:ok, _report, rest} ->
-        await_motors_disabled(socket, joints, rest, deadline)
-
-      {:more} ->
-        with {:ok, data} <- CommandSocket.receive_before(socket, deadline) do
-          await_motors_disabled(socket, joints, buffer <> data, deadline)
-        end
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp disarm_frame(:stop), do: Protocol.cmd_stop(0)
-  defp disarm_frame(:hold), do: Protocol.cmd_enable(0, false)
-
-  defp send_disarm(socket, action) do
-    frame = disarm_frame(action)
-
-    with :ok <- :gen_tcp.send(socket, frame),
-         :ok <- confirm_disarm(socket, frame, action) do
-      :ok
-    else
-      {:error, reason} -> CommandFailed.reply(:disarm, reason)
-    end
-  end
-
-  defp confirm_disarm(socket, <<transaction::16, _::32, register, _::binary>>, action) do
-    deadline = System.monotonic_time(:millisecond) + @disarm_response_timeout_ms
-
-    case {action, CommandSocket.receive_response(socket, transaction, register, <<>>, deadline)} do
-      {_, {:ok, status, _}} when (status &&& 0x48) == 0 ->
-        :ok
-
-      {:stop, response} ->
-        confirm_stopped(socket, response)
-
-      {:hold, {:ok, status, _}} ->
-        {:error, CommandRejected.exception(register: register, status_byte: status)}
-
-      {:hold, {:error, reason}} ->
-        {:error, reason}
-    end
-  end
-
-  # A stopped controller can still report an existing arm error. In that case,
-  # and when no stop acknowledgement arrived, verify the stopped state itself.
-  defp confirm_stopped(socket, stop_response) do
-    deadline = System.monotonic_time(:millisecond) + @disarm_response_timeout_ms
-
-    register = Registers.get_state()
-
-    with :ok <- :gen_tcp.send(socket, Protocol.build_frame(1, register, <<>>)),
-         {:ok, status, <<4>>} when (status &&& 0x08) == 0 <-
-           CommandSocket.receive_response(socket, 1, register, <<>>, deadline) do
-      :ok
-    else
-      readback -> {:error, {:stop_unconfirmed, stop_response, readback}}
-    end
-  end
+  def disarm(opts), do: Disarm.run(opts)
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
 
@@ -458,7 +329,7 @@ defmodule BB.Ufactory.Controller do
         error_report_grace_ms: Keyword.get(opts, :error_report_grace_ms, 0),
         error_report_grace_until: nil,
         ignore_error_codes: Keyword.get(opts, :ignore_error_codes, []),
-        # Hardware config opts — read once during apply_hardware_config/1
+        # Hardware config opts — read once during HardwareConfig.configure/1
         tcp_offset: Keyword.get(opts, :tcp_offset),
         tcp_load: Keyword.get(opts, :tcp_load),
         reduced_mode: Keyword.get(opts, :reduced_mode, false),
@@ -469,8 +340,7 @@ defmodule BB.Ufactory.Controller do
         fence_on: Keyword.get(opts, :fence_on, false)
       }
 
-      with :ok <- validate_hardware_config(state),
-           {:ok, state} <- apply_hardware_config(state),
+      with {:ok, state} <- HardwareConfig.configure(state),
            :ok <- :inet.setopts(cmd_socket, active: true) do
         # A lost BB safety controller cannot run its own callbacks. Let
         # supervisor shutdown reach terminate/2 on the surviving driver.
@@ -726,7 +596,7 @@ defmodule BB.Ufactory.Controller do
         state
       )
       when from in [:armed, :disarming] and to in [:disarming, :disarmed, :error] do
-    case send_command(disarm_frame(state.disarm_action), ArmSession.close(state)) do
+    case send_command(Disarm.frame(state.disarm_action), ArmSession.close(state)) do
       {:ok, state} -> {:noreply, state}
       {:fatal, reason, state} -> cmd_socket_fatal(reason, state)
     end
@@ -908,7 +778,7 @@ defmodule BB.Ufactory.Controller do
     )
 
     frames = [
-      disarm_frame(state.disarm_action),
+      Disarm.frame(state.disarm_action),
       if(state.arm_frames[:gripper], do: Protocol.cmd_gripper_enable(0, false)),
       if(state.arm_frames[:linear_track], do: Protocol.cmd_linear_track_enable(0, false)),
       if(state.arm_frames[:force_torque], do: Protocol.cmd_ft_sensor_enable(0, false))
@@ -922,139 +792,6 @@ defmodule BB.Ufactory.Controller do
         {:fatal, _, _} -> {:halt, acc}
       end
     end)
-  end
-
-  # ── Hardware configuration ────────────────────────────────────────────────────
-  #
-  # Sends persistent arm configuration commands immediately after TCP connections
-  # are established. Each helper is a no-op when the corresponding opt is nil/false.
-  # Validate every option before the first write. The fence also requires
-  # acknowledgement and readback. The remaining writes log transport errors.
-
-  defp validate_hardware_config(state) do
-    case Options.hardware(state) do
-      :ok -> :ok
-      {:error, :tcp_boundary} -> CommandFailed.reply(:tcp_boundary, :invalid_limits)
-      {:error, key} -> CommandFailed.reply(key, :invalid_configuration)
-    end
-  end
-
-  defp apply_hardware_config(state) do
-    state =
-      state
-      |> maybe_send_tcp_offset()
-      |> maybe_send_tcp_load()
-      |> maybe_send_reduced_tcp_speed()
-      |> maybe_send_reduced_joint_speed()
-      |> maybe_send_reduced_joint_ranges()
-
-    with {:ok, state} <- configure_fence(state) do
-      {:ok, maybe_send_reduced_mode(state)}
-    end
-  end
-
-  defp maybe_send_tcp_offset(%{tcp_offset: {x, y, z, roll, pitch, yaw}} = state) do
-    frame = Protocol.cmd_set_tcp_offset(state.txn_id, x, y, z, roll, pitch, yaw)
-    log_config_send("tcp_offset", :gen_tcp.send(state.cmd_socket, frame), state)
-    %{state | txn_id: next_txn(state.txn_id)}
-  end
-
-  defp maybe_send_tcp_offset(state), do: state
-
-  defp maybe_send_tcp_load(%{tcp_load: {mass, cx, cy, cz}} = state) do
-    frame = Protocol.cmd_set_tcp_load(state.txn_id, mass, cx, cy, cz)
-    log_config_send("tcp_load", :gen_tcp.send(state.cmd_socket, frame), state)
-    %{state | txn_id: next_txn(state.txn_id)}
-  end
-
-  defp maybe_send_tcp_load(state), do: state
-
-  defp maybe_send_reduced_tcp_speed(%{reduced_tcp_speed: speed} = state) when not is_nil(speed) do
-    frame = Protocol.cmd_set_reduced_tcp_speed(state.txn_id, speed * 1.0)
-    log_config_send("reduced_tcp_speed", :gen_tcp.send(state.cmd_socket, frame), state)
-    %{state | txn_id: next_txn(state.txn_id)}
-  end
-
-  defp maybe_send_reduced_tcp_speed(state), do: state
-
-  defp maybe_send_reduced_joint_speed(%{reduced_joint_speed: speed} = state)
-       when not is_nil(speed) do
-    frame = Protocol.cmd_set_reduced_joint_speed(state.txn_id, speed * 1.0)
-    log_config_send("reduced_joint_speed", :gen_tcp.send(state.cmd_socket, frame), state)
-    %{state | txn_id: next_txn(state.txn_id)}
-  end
-
-  defp maybe_send_reduced_joint_speed(state), do: state
-
-  defp maybe_send_reduced_joint_ranges(%{reduced_joint_ranges: ranges} = state)
-       when is_list(ranges) and length(ranges) == 7 do
-    frame = Protocol.cmd_set_reduced_joint_ranges(state.txn_id, ranges)
-    log_config_send("reduced_joint_ranges", :gen_tcp.send(state.cmd_socket, frame), state)
-    %{state | txn_id: next_txn(state.txn_id)}
-  end
-
-  defp maybe_send_reduced_joint_ranges(state), do: state
-
-  defp configure_fence(%{tcp_boundary: nil, fence_on: false} = state), do: {:ok, state}
-
-  defp configure_fence(%{tcp_boundary: {xmin, xmax, ymin, ymax, zmin, zmax}} = state) do
-    limits = [xmax, xmin, ymax, ymin, zmax, zmin]
-    frame = Protocol.cmd_set_tcp_boundary(state.txn_id, xmin, xmax, ymin, ymax, zmin, zmax)
-    expected = for limit <- limits, into: <<>>, do: <<limit::signed-16>>
-
-    with {:ok, _, state} <- config_exchange(frame, state),
-         {:ok, response, state} <-
-           config_exchange(
-             Protocol.build_frame(state.txn_id, Registers.get_reduced_state(), <<>>),
-             state
-           ),
-         <<_mode, ^expected::binary-size(12), _::binary>> <- response do
-      enable_fence(state)
-    else
-      {:error, reason} -> {:error, reason}
-      _ -> CommandFailed.reply(:tcp_boundary, :readback_mismatch)
-    end
-  end
-
-  defp enable_fence(%{fence_on: false} = state), do: {:ok, state}
-
-  defp enable_fence(state) do
-    with {:ok, _, state} <- config_exchange(Protocol.cmd_set_fence_on(state.txn_id, true), state),
-         do: {:ok, state}
-  end
-
-  # During init the command socket is still passive, so verification completes
-  # before any runtime caller can submit a command.
-  defp config_exchange(<<id::16, _::32, register, _::binary>> = frame, state) do
-    deadline = System.monotonic_time(:millisecond) + @response_timeout_ms
-
-    with :ok <- :gen_tcp.send(state.cmd_socket, frame),
-         {:ok, status, params} <-
-           CommandSocket.receive_response(state.cmd_socket, id, register, <<>>, deadline) do
-      if (status &&& 0x48) == 0 do
-        {:ok, params, %{state | txn_id: next_txn(id)}}
-      else
-        {:error, CommandRejected.exception(register: register, status_byte: status)}
-      end
-    else
-      {:error, reason} -> CommandFailed.reply(:fence_configuration, reason)
-    end
-  end
-
-  defp maybe_send_reduced_mode(%{reduced_mode: true} = state) do
-    frame = Protocol.cmd_set_reduced_mode(state.txn_id, true)
-    log_config_send("reduced_mode", :gen_tcp.send(state.cmd_socket, frame), state)
-    %{state | txn_id: next_txn(state.txn_id)}
-  end
-
-  defp maybe_send_reduced_mode(state), do: state
-
-  defp log_config_send(_key, :ok, _state), do: :ok
-
-  defp log_config_send(key, {:error, reason}, state) do
-    Logger.warning(
-      "[BB.Ufactory.Controller] #{key} config send failed for #{state.controller_name}: #{inspect(reason)}"
-    )
   end
 
   defp create_ets(robot, controller_name, joint_count) do
@@ -1480,7 +1217,7 @@ defmodule BB.Ufactory.Controller do
     id = state.txn_id
 
     case :gen_tcp.send(state.cmd_socket, <<id::16, body::binary>>) do
-      :ok -> {:ok, %{state | txn_id: available_txn(next_txn(id), state.pending)}}
+      :ok -> {:ok, %{state | txn_id: available_txn(CommandSocket.next_txn(id), state.pending)}}
       {:error, reason} -> {:fatal, reason, state}
     end
   end
@@ -1503,7 +1240,7 @@ defmodule BB.Ufactory.Controller do
   end
 
   defp available_txn(id, pending) when is_map_key(pending, id),
-    do: available_txn(next_txn(id), pending)
+    do: available_txn(CommandSocket.next_txn(id), pending)
 
   defp available_txn(id, _pending), do: id
 
@@ -1578,6 +1315,4 @@ defmodule BB.Ufactory.Controller do
   defp cmd_socket_fatal(reason, state) do
     {:stop, fatal_stop_reason(reason, state), state}
   end
-
-  defp next_txn(txn_id), do: rem(txn_id + 1, 65_536)
 end

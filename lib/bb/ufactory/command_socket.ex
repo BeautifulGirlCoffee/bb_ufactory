@@ -7,6 +7,10 @@ defmodule BB.Ufactory.CommandSocket do
 
   alias BB.Ufactory.Protocol
 
+  @doc "Advances the unsigned 16-bit transaction number, wrapping after 65535."
+  @spec next_txn(non_neg_integer()) :: non_neg_integer()
+  def next_txn(txn_id), do: rem(txn_id + 1, 65_536)
+
   # An actuator may outlive its controller. Return a driver refusal on
   # process loss instead of crashing the actuator or retrying motion.
   @doc "Returns a driver error if the controller disappears during a call."
