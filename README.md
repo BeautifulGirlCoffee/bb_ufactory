@@ -50,19 +50,18 @@ Add `bb_ufactory` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:bb_ufactory, "~> 0.2"}
+    {:bb_ufactory, "~> 0.3.0"}
   ]
 end
 ```
 
-The BB 0.39 examples below use the current source tree. Until a release
-includes these changes, use a path dependency such as
-`{:bb_ufactory, path: "../bb_ufactory"}` to try them from a sibling project.
+Run `mix deps.get` to install the driver and Beam Bots. If your project
+also declares `bb` directly, update its requirement to `~> 0.39.0`.
 
 ## Requirements
 
 - UFactory xArm arm connected via Ethernet
-- Elixir 1.20 and Beam Bots `~> 0.39.0` for this checkout
+- Elixir 1.20+ and Beam Bots `~> 0.39.0`
 
 ## Usage
 

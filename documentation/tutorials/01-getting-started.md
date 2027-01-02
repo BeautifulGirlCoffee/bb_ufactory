@@ -22,14 +22,14 @@ Add `bb_ufactory` to your `mix.exs` dependencies:
 ```elixir
 def deps do
   [
-    {:bb_ufactory, "~> 0.2"}
+    {:bb_ufactory, "~> 0.3.0"}
   ]
 end
 ```
 
-Mix fetches the Beam Bots version required by your `bb_ufactory` release.
-The examples here use the BB 0.39 driver in this checkout. Use a path
-dependency on the checkout until a published release includes it.
+Mix fetches Beam Bots `~> 0.39.0` with the driver. If you're upgrading
+from `bb_ufactory` 0.2, review the [changes to fault handling and feedback](04-feedback-and-safety.md)
+before operating an arm.
 
 ```bash
 mix deps.get
