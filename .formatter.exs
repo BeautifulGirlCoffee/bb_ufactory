@@ -7,6 +7,9 @@
 # hand-maintained copy that drifts as the DSL grows.
 [
   import_deps: [:bb],
-  inputs: ["{mix,.formatter}.exs", "{config,lib,test}/**/*.{ex,exs}"],
+  inputs: [
+    "{mix,.check,.formatter,.plumbline,.reach}.exs",
+    "{config,examples,lib,test}/**/*.{ex,exs}"
+  ],
   plugins: [Spark.Formatter]
 ]

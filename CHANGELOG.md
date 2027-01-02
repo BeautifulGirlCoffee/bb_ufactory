@@ -46,6 +46,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Simulator.prepare_arm/2` returns an error on a failed write.
 - Nominal xArm6 kinematics, URDF export, optional collision boxes and
   firmware comparisons at three nonzero poses.
+- Enforce Plumbline's Type checked standard in `mix check --no-retry` and CI.
+  Add API and behavior contracts, an executable xArm6 geometry example,
+  report load and timing tests, and packaged usage rules. Increase the
+  ExCoveralls minimum from 90% to 99% and include registers and robot code.
+  Require 98% native Mix coverage and zero duplicate blocks in ExDNA.
+- Separate controller hardware setup and independent disarm confirmation
+  into internal modules. Document the complete register list.
 
 See [feedback and safety](documentation/tutorials/04-feedback-and-safety.md)
 and [xArm6 geometry](documentation/tutorials/05-xarm6-geometry.md).

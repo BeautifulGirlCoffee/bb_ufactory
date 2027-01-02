@@ -24,7 +24,9 @@ IK internally, so both joint-space and Cartesian-space commands are supported na
 ## Build and Test Commands
 
 ```bash
-mix check --no-retry    # Run all checks (compile, test, format, credo, dialyzer, reuse)
+mix check --no-retry    # Full gate, including Plumbline, ExCoveralls and REUSE
+mix plumbline.ci        # Remeasure the protected standard
+mix plumbline --report  # Inspect the last assessment
 mix test                # Run tests
 mix test path/to/test.exs:42  # Run single test at line
 mix format              # Format code
@@ -32,6 +34,12 @@ mix credo --strict      # Linting
 ```
 
 The project uses `ex_check` — always prefer `mix check --no-retry` over running individual tools.
+Plumbline enforces Type checked, including strict Credo, Doctor and Dialyzer.
+Plumbline also runs ExDNA with zero duplicate blocks allowed.
+Review `mix plumbline.climb` for problems. The CI workflow compares
+`test/plumbline/standard.lock` with the approved base lock when available.
+Keep approved contracts intact. Review intentional changes with the maintainer
+before updating a lock. Use `mix plumbline.lock` for a read-only preview.
 
 ## Architecture
 
@@ -185,7 +193,7 @@ The library uses BB's:
 
 ### Testing
 
-Tests use Mimic to mock `BB`, `BB.Process`, `BB.Robot`, and `BB.Safety`. Actuator
+Tests use Mimic to mock `BB`, `BB.Process`, `BB.Robot`, `BB.Safety` and the simulator CLI's `BB.Ufactory.Simulator`. Actuator
 commands are delivered by `BB.Actuator.Server` to `handle_command/2` (bb >= 0.23) —
 unit tests call `handle_command/2` on the callback module directly. Hardware tests
 are tagged `@tag :hardware` and excluded from `mix test` by default. Test support modules
@@ -195,7 +203,9 @@ Test files mirror the `lib/` structure:
 - `test/support/loopback.ex` — BB robots and local TCP peers for safety, parameter, feedback and estimator tests
 - `test/bb/ufactory/safety_test.exs` — arm epochs, fault latching, cancellation, shutdown and restart
 - `test/bb/ufactory/estimator_integration_test.exs` — BB reactions and health transitions
-- `test/bb/ufactory/controller_test.exs` — controller lifecycle, ETS, pubsub, error handling
+- `test/bb/ufactory/controller*_test.exs` — controller lifecycle, feedback and setup, with shared helpers in `test/support/controller_case.ex`
+- `test/plumbline/` — public API contracts and named behavior cases specified in `standard.exs`
+- `test/perf/` and `test/examples/` — report load and benchmark checks and executable offline examples
 - `test/bb/ufactory/protocol_test.exs` — frame encoding/parsing
 - `test/bb/ufactory/report_test.exs` — report frame parsing
 - `test/bb/ufactory/model_test.exs` — model config
@@ -211,6 +221,7 @@ Test files mirror the `lib/` structure:
 ## Dependencies
 
 - `bb ~> 0.39.0` — The Beam Bots robotics framework
+- `plumbline ~> 0.9.0` — development and test quality checks
 
 ## Reference Material
 

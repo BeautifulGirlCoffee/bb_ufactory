@@ -251,6 +251,29 @@ frames that are 135+ bytes, which requires the F/T sensor to be enabled via
 Error codes are not included in real-time report frames; they are polled from the command
 socket (register 0x0F) once per second alongside the heartbeat.
 
+## Code quality
+
+Run `mix deps.get --check-locked` and `mix check --no-retry` from the
+repository root. This runs the same checks as CI, including Plumbline and
+an independent randomized ExCoveralls run. Docker is needed for REUSE.
+The quality checks use local TCP peers and require no arm or simulator.
+
+We enforce **Type checked**, the highest level in Plumbline 0.9, with
+strict Credo, a zero-clone ExDNA check, 100% Doctor coverage for
+documentation and specs, and Dialyzer. The native Mix coverage floor
+is 98% and ExCoveralls requires 99% on production code. The reviewed
+lock in `test/plumbline/standard.lock` can raise the native minimum.
+We also check public APIs, named behavior tests for arm sessions, feedback and motion,
+the offline geometry example, usage rules, component guides, and report
+processing under load.
+
+Use `mix plumbline.ci` to rerun just Plumbline, `mix plumbline --report`
+to inspect the last run and `mix plumbline.climb` for suggested repairs.
+Pull requests are checked against the base branch's lock once it exists.
+Review intentional changes to the contracts or the standard with a
+maintainer. To preview stronger protection after a full run, use
+`mix plumbline.lock`.
+
 ## Testing
 
 Three tiers, from fastest to closest-to-production:
