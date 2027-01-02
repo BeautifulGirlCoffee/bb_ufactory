@@ -20,6 +20,12 @@
     errors: ["BB.Error.Protocol.Ufactory.*"],
     components: [
       "BB.Ufactory.Controller",
+      "BB.Ufactory.Estimator.*",
+      "BB.Ufactory.ArmSession",
+      "BB.Ufactory.CommandSocket",
+      "BB.Ufactory.Disarm",
+      "BB.Ufactory.HardwareConfig",
+      "BB.Ufactory.ReportStream",
       "BB.Ufactory.Actuator.*",
       "BB.Ufactory.Sensor.*"
     ],

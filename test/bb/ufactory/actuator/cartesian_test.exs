@@ -11,6 +11,7 @@ defmodule BB.Ufactory.Actuator.CartesianTest do
   alias BB.Error.Protocol.Ufactory.CommandFailed
   alias BB.Message
   alias BB.Message.Actuator.BeginMotion
+  alias BB.Message.Actuator.Command
   alias BB.Ufactory.Actuator.Cartesian
   alias BB.Ufactory.Message.Command.CartesianMove
   alias BB.Ufactory.Protocol
@@ -36,6 +37,13 @@ defmodule BB.Ufactory.Actuator.CartesianTest do
   # ── init/1 ───────────────────────────────────────────────────────────────────
 
   describe "init/1" do
+    test "an unavailable ETS lookup does not cache an error tuple as a table" do
+      expect(BB.Process, :call, fn TestRobot, :xarm, :get_ets -> {:error, :not_ready} end)
+
+      assert {:ok, %{ets: nil}} =
+               Cartesian.init(bb: %{robot: TestRobot, path: [:cartesian]}, controller: :xarm)
+    end
+
     test "stores bb, controller, speed, acceleration, and ets in state" do
       ets = make_ets()
 
@@ -176,6 +184,34 @@ defmodule BB.Ufactory.Actuator.CartesianTest do
       assert_in_delta bm.target_position, 0.3, 1.0e-6
     end
 
+    test "a scoped Stop cannot stop the whole arm" do
+      state = make_state()
+      reject(&BB.Process.call/3)
+
+      assert {:reply, {:error, {:unsupported_command, Command.Stop}}, ^state} =
+               Cartesian.handle_command(Command.Stop.new!(:cartesian, mode: :immediate), state)
+    end
+
+    test "loss of the feedback table after dispatch does not retry a move" do
+      ets = make_ets()
+      state = make_state(ets: ets)
+
+      expect(BB.Process, :call, fn TestRobot, :xarm, {:send_motion, nil, _} ->
+        :ets.delete(ets)
+        :ok
+      end)
+
+      expect(BB, :publish, fn TestRobot,
+                              [:actuator | _],
+                              %Message{payload: %BeginMotion{} = motion} ->
+        assert_in_delta motion.target_position, 0.5, 1.0e-6
+        :ok
+      end)
+
+      pose = {300.0, 400.0, 0.0, 0.0, 0.0, 0.0}
+      assert {:noreply, ^state} = Cartesian.handle_command(cartesian_move_msg(pose), state)
+    end
+
     test "replies with the error when the controller cannot deliver the frame" do
       state = make_state()
 
@@ -194,7 +230,7 @@ defmodule BB.Ufactory.Actuator.CartesianTest do
     end
 
     test "BeginMotion target_position is the travel distance in metres" do
-      state = make_state()
+      state = make_state(ets: nil)
       # No ETS → current position falls back to {0,0,0}; distance = 300 mm.
       pose = {300.0, 0.0, 0.0, 0.0, 0.0, 0.0}
       test_pid = self()

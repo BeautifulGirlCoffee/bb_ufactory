@@ -20,28 +20,24 @@ defmodule BB.Ufactory.Actuator.Cartesian do
 
   The actuator declares `BB.Ufactory.Message.Command.CartesianMove` via
   `c:BB.Actuator.command_payloads/1`, so pose commands travel through BB's
-  gated command pipeline. Stamp the message with the active arm epoch before
-  sending it.
+  gated command pipeline. `BB.Ufactory.move_cartesian/4` validates the payload
+  and stamps it with the active arm epoch.
 
-      alias BB.Ufactory.Message.Command.CartesianMove
+      pose = [x: 300.0, y: 0.0, z: 400.0, roll: 3.14159, pitch: 0.0, yaw: 0.0]
+      {:ok, :accepted} = BB.Ufactory.move_cartesian(MyRobot, :cartesian, pose)
 
-      msg = BB.Message.new!(CartesianMove, :tcp,
-        x: 300.0, y: 0.0, z: 400.0, roll: 3.14159, pitch: 0.0, yaw: 0.0)
-      {:ok, epoch} = BB.Safety.epoch(MyRobot)
-      command = %{msg | arm_epoch: epoch}
-
-      # Synchronous delivery confirms actuator acceptance.
-      {:ok, :accepted} = BB.call(MyRobot, :tcp, {:command, command})
-
-      # Alternatively, send without waiting for acceptance.
-      BB.cast(MyRobot, :tcp, {:command, command, nil})
+  For asynchronous delivery use `delivery: :direct`. The returned ID
+  correlates a later `{:bb, :command_rejected, actuator, id, reason}`.
+  Acceptance does not confirm physical arrival. Stale reports prevent
+  dispatch. A Cartesian move retires earlier joint targets.
 
   - `x`, `y`, `z` — position in **millimetres**
   - `roll`, `pitch`, `yaw` — orientation in **radians**
 
   `speed` and `acceleration` default to the values configured in
   `options_schema` and can be overridden per-command in the payload.
-
+  With `position_unit: :meter` the helper converts supplied position,
+  speed and acceleration from metres, m/s and m/s² before dispatch.
   """
 
   use BB.Actuator,
@@ -67,8 +63,9 @@ defmodule BB.Ufactory.Actuator.Cartesian do
 
   alias BB.Error.Protocol.Ufactory.CommandFailed
   alias BB.Message
-  alias BB.Message.Actuator.BeginMotion
+  alias BB.Ufactory.CommandSocket
   alias BB.Ufactory.Message.Command.CartesianMove
+  alias BB.Ufactory.Options
   alias BB.Ufactory.Protocol
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
@@ -80,20 +77,44 @@ defmodule BB.Ufactory.Actuator.Cartesian do
     speed = Keyword.get(opts, :speed, 100.0)
     acceleration = Keyword.get(opts, :acceleration, 2000.0)
 
+    case check_rates(speed, acceleration) do
+      :ok -> start(bb, controller, speed, acceleration, opts)
+      {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  defp start(bb, controller, speed, acceleration, opts) do
     ets =
       case BB.Process.call(bb.robot, controller, :get_ets) do
         ref when is_reference(ref) or is_atom(ref) -> ref
         _ -> nil
       end
 
+    BB.Safety.register(__MODULE__, robot: bb.robot, path: bb.path)
+
     {:ok,
      %{
        bb: bb,
+       options: Map.new(opts),
        controller: controller,
        speed: speed * 1.0,
        acceleration: acceleration * 1.0,
        ets: ets
      }}
+  end
+
+  @impl BB.Actuator
+  def handle_options(opts, state) do
+    with {:ok, next} <- Options.change(opts, state, [:speed, :acceleration]),
+         :ok <- check_rates(next.speed, next.acceleration) do
+      {:ok, next}
+    end
+  end
+
+  defp check_rates(speed, acceleration) do
+    if Options.rate?(speed) and Options.rate?(acceleration),
+      do: :ok,
+      else: CommandFailed.reply(:cartesian_configuration, :invalid_rate)
   end
 
   # ── disarm/1 — controller handles hardware stop ──────────────────────────────
@@ -114,6 +135,22 @@ defmodule BB.Ufactory.Actuator.Cartesian do
 
   @impl BB.Actuator
   def handle_command(%Message{payload: %CartesianMove{} = cmd} = message, state) do
+    # A caller can construct a struct without going through Message.new.
+    with :ok <- CartesianMove.validate(cmd),
+         :ok <- move(cmd, message, state) do
+      {:noreply, state}
+    else
+      {:error, reason} -> {:reply, CommandFailed.reply(:cartesian_move, reason), state}
+    end
+  end
+
+  def handle_command(%Message{payload: payload}, state) do
+    {:reply, {:error, {:unsupported_command, payload.__struct__}}, state}
+  end
+
+  # ── Private helpers ──────────────────────────────────────────────────────────
+
+  defp move(cmd, message, state) do
     # The payload accepts integers for ergonomics (`x: 300`); normalize to
     # floats before they reach the fp32 encoders.
     pose = {
@@ -128,22 +165,9 @@ defmodule BB.Ufactory.Actuator.Cartesian do
     speed = :erlang.float(cmd.speed || state.speed)
     accel = :erlang.float(cmd.acceleration || state.acceleration)
 
-    case send_cartesian(pose, speed, accel, message, state) do
-      :ok -> {:noreply, state}
-      {:error, reason} -> {:reply, CommandFailed.reply(:cartesian_move, reason), state}
-    end
-  end
-
-  def handle_command(%Message{payload: payload}, state) do
-    {:reply, {:error, {:unsupported_command, payload.__struct__}}, state}
-  end
-
-  # ── Private helpers ──────────────────────────────────────────────────────────
-
-  defp send_cartesian(pose, speed, accel, message, state) do
     frame = Protocol.cmd_move_cartesian(0, pose, speed, accel)
 
-    case BB.Process.call(
+    case CommandSocket.call(
            state.bb.robot,
            state.controller,
            {:send_motion, message.arm_epoch, frame}
@@ -164,7 +188,6 @@ defmodule BB.Ufactory.Actuator.Cartesian do
   # estimate uses the speed this command was actually sent with, which may be
   # a per-command override rather than the configured default.
   defp publish_begin_motion({x, y, z, _roll, _pitch, _yaw}, speed, command_id, state) do
-    actuator_name = List.last(state.bb.path)
     {cx, cy, cz} = current_position(state)
     dx = x - cx
     dy = y - cy
@@ -182,15 +205,7 @@ defmodule BB.Ufactory.Actuator.Cartesian do
 
     fields = if command_id, do: Keyword.put(fields, :command_id, command_id), else: fields
 
-    case Message.new(BeginMotion, actuator_name, fields) do
-      {:ok, msg} ->
-        BB.publish(state.bb.robot, [:actuator | state.bb.path], msg)
-
-      {:error, reason} ->
-        Logger.warning(
-          "[BB.Ufactory.Actuator.Cartesian] Failed to build BeginMotion: #{inspect(reason)}"
-        )
-    end
+    BB.Actuator.publish_begin_motion(state.bb.robot, state.bb.path, fields)
   end
 
   defp current_position(%{ets: ets}) when not is_nil(ets) do

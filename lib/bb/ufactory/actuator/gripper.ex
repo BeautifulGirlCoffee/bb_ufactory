@@ -8,7 +8,10 @@ defmodule BB.Ufactory.Actuator.Gripper do
 
   Controls the UFactory Gripper G2 via the xArm RS485 RTU proxy (register
   0x7C). Position is expressed in **pulse units** (0–850, where 850 is
-  fully open), capped in `BB.Ufactory.Protocol.cmd_gripper_position/2`.
+  fully open) by default. Supply a calibrated `meters_per_pulse` for
+  position commands in metres. In calibrated mode, motor profile bounds
+  further restrict the position and speed to representable pulse values.
+  The configured speed is always in pulses per second.
 
   ## Lifecycle
 
@@ -23,8 +26,8 @@ defmodule BB.Ufactory.Actuator.Gripper do
   ## Command Interface
 
   Receives standard `%BB.Message.Actuator.Command.Position{}` commands, where
-  `position` is the target position in pulse units (0.0–850.0). Non-integer
-  values are rounded to the nearest integer. All transports converge on
+  `position` is the target in the configured units. Commands are rounded
+  to the nearest allowed pulse. All transports converge on
   `c:BB.Actuator.handle_command/2`; only `Command.Position` is declared, so
   the framework refuses other payload types before the driver sees them. A
   synchronous caller (`BB.Actuator.set_position/4`) receives `{:error, reason}`
@@ -33,8 +36,8 @@ defmodule BB.Ufactory.Actuator.Gripper do
   ## Disarm
 
   On disarm, the actuator sends `cmd_gripper_enable(false)` through the
-  controller via `BB.Process.call/3`, avoiding the need for `host`/`port`
-  in the actuator's init opts.
+  controller. If that transport fails, it uses an independent connection
+  to the endpoint saved at registration. A device refusal is final.
   """
 
   use BB.Actuator,
@@ -50,7 +53,7 @@ defmodule BB.Ufactory.Actuator.Gripper do
         doc: "Calibrated positive scale for metre-based position commands. Omit for pulse units."
       ],
       speed: [
-        type: :pos_integer,
+        type: {:custom, BB.Ufactory.Options, :bounded_integer, [65_535]},
         default: 1500,
         doc: "Gripper speed in pulse units per second (default: 1500)"
       ]
@@ -60,9 +63,10 @@ defmodule BB.Ufactory.Actuator.Gripper do
 
   alias BB.Error.Protocol.Ufactory.CommandFailed
   alias BB.Message
-  alias BB.Message.Actuator.BeginMotion
   alias BB.Message.Actuator.Command
   alias BB.Ufactory.Accessory
+  alias BB.Ufactory.CommandSocket
+  alias BB.Ufactory.Options
   alias BB.Ufactory.Protocol
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
@@ -75,22 +79,44 @@ defmodule BB.Ufactory.Actuator.Gripper do
 
     meters_per_pulse = Keyword.get(opts, :meters_per_pulse)
 
-    if is_nil(meters_per_pulse) or meters_per_pulse > 0 do
-      BB.Safety.register(__MODULE__, robot: bb.robot, path: bb.path, opts: opts)
-      register_arm_frames(bb.robot, controller, speed)
+    state = %{
+      bb: bb,
+      options: Map.new(opts),
+      controller: controller,
+      speed: speed,
+      meters_per_pulse: meters_per_pulse,
+      last_commanded: nil
+    }
 
-      {:ok,
-       %{
-         bb: bb,
-         controller: controller,
-         speed: speed,
-         meters_per_pulse: meters_per_pulse,
-         last_commanded: nil
-       }}
+    with :ok <- validate_scale(meters_per_pulse),
+         {:ok, state} <- Accessory.limit_motion(state, meters_per_pulse, 850, 1) do
+      Accessory.register_disarm(__MODULE__, opts)
+      register_arm_frames(bb.robot, controller, state.speed)
+      {:ok, state}
     else
-      {:stop, CommandFailed.exception(operation: :gripper_configuration, reason: :invalid_scale)}
+      {:error, reason} ->
+        {:stop, CommandFailed.exception(operation: :gripper_configuration, reason: reason)}
     end
   end
+
+  defp validate_scale(nil), do: :ok
+
+  defp validate_scale(scale) do
+    if Options.rate?(scale), do: :ok, else: {:error, :invalid_scale}
+  end
+
+  @impl BB.Actuator
+  def handle_options(opts, state) do
+    with {:ok, next} <- Options.change(opts, state, [:speed]),
+         {:ok, next} <- Accessory.limit_motion(next, next.meters_per_pulse, 850, 1),
+         :ok <-
+           Accessory.replace(state.bb.robot, state.controller, :gripper, arm_frames(next.speed)) do
+      {:ok, next}
+    end
+  end
+
+  defp arm_frames(speed),
+    do: [Protocol.cmd_gripper_enable(0, true), Protocol.cmd_gripper_speed(0, speed)]
 
   # ── disarm/1 — disable gripper via controller ───────────────────────────────
 
@@ -126,7 +152,7 @@ defmodule BB.Ufactory.Actuator.Gripper do
   # Registers the enable + speed frames with the controller, which sends them
   # at the end of its arm sequence (or immediately if already armed).
   defp register_arm_frames(robot, controller, speed) do
-    frames = [Protocol.cmd_gripper_enable(0, true), Protocol.cmd_gripper_speed(0, speed)]
+    frames = arm_frames(speed)
 
     case Accessory.register(robot, controller, :gripper, frames) do
       :ok ->
@@ -140,16 +166,13 @@ defmodule BB.Ufactory.Actuator.Gripper do
   end
 
   defp apply_gripper_position(message, state) do
-    pos_int =
-      message.payload.position
-      |> Kernel./(state.meters_per_pulse || 1.0)
-      |> max(0)
-      |> min(850)
-      |> round()
+    scale = state.meters_per_pulse || 1.0
+    {lower, upper} = state[:limits] || {0, 850}
+    pos_int = round(min(max(message.payload.position, lower * scale), upper * scale) / scale)
 
     frame = Protocol.cmd_gripper_position(0, pos_int)
 
-    case BB.Process.call(
+    case CommandSocket.call(
            state.bb.robot,
            state.controller,
            {:send_motion, message.arm_epoch, frame}
@@ -168,7 +191,6 @@ defmodule BB.Ufactory.Actuator.Gripper do
   end
 
   defp publish_begin_motion(pos_int, command_id, state) do
-    actuator_name = List.last(state.bb.path)
     # The last commanded target is the initial-position estimate; before the
     # first command the jaw position is unknown, so fall back to the old
     # worst-case-from-0 travel estimate rather than claiming zero travel.
@@ -187,14 +209,6 @@ defmodule BB.Ufactory.Actuator.Gripper do
 
     fields = if command_id, do: Keyword.put(fields, :command_id, command_id), else: fields
 
-    case Message.new(BeginMotion, actuator_name, fields) do
-      {:ok, msg} ->
-        BB.publish(state.bb.robot, [:actuator | state.bb.path], msg)
-
-      {:error, reason} ->
-        Logger.warning(
-          "[BB.Ufactory.Actuator.Gripper] Failed to build BeginMotion: #{inspect(reason)}"
-        )
-    end
+    BB.Actuator.publish_begin_motion(state.bb.robot, state.bb.path, fields)
   end
 end

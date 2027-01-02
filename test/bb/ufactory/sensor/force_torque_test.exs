@@ -67,7 +67,7 @@ defmodule BB.Ufactory.Sensor.ForceTorqueTest do
       assert_receive {:enable_sent, ^expected_frame}, 500
     end
 
-    test "registers the enable frame for re-arm (sensor is disabled on disarm)" do
+    test "registers the disarm callback and the enable frame for re-arm" do
       expected_frame = Protocol.cmd_ft_sensor_enable(0, true)
       test_pid = self()
 
@@ -84,6 +84,12 @@ defmodule BB.Ufactory.Sensor.ForceTorqueTest do
       BB
       |> stub(:subscribe, fn _robot, _path -> :ok end)
 
+      BB.Safety
+      |> expect(:register, fn ForceTorque, registration ->
+        assert registration == [robot: TestRobot, path: [:wrench], opts: make_opts()]
+        :ok
+      end)
+
       assert {:ok, _state} = ForceTorque.init(make_opts())
       assert_receive {:registered, [^expected_frame]}, 500
     end
@@ -97,6 +103,12 @@ defmodule BB.Ufactory.Sensor.ForceTorqueTest do
 
       opts = make_opts()
       assert {:ok, _state} = ForceTorque.init(opts)
+    end
+
+    test "subscribes even when the controller exits during configuration" do
+      stub(BB.Process, :call, fn TestRobot, :xarm, _ -> exit(:noproc) end)
+      expect(BB, :subscribe, fn TestRobot, [:sensor, :xarm, :wrench] -> :ok end)
+      assert {:ok, %{controller: :xarm}} = ForceTorque.init(make_opts())
     end
 
     test "completes init even when enable command fails" do
@@ -160,7 +172,7 @@ defmodule BB.Ufactory.Sensor.ForceTorqueTest do
       expected_frame = Protocol.cmd_ft_sensor_enable(0, false)
 
       BB.Process
-      |> expect(:call, fn TestRobot, :xarm, {:send_command, frame} ->
+      |> expect(:call, fn TestRobot, :xarm, {:disarm_request, _, {:send_command, frame}}, 1_000 ->
         assert frame == expected_frame
         :ok
       end)
@@ -171,7 +183,9 @@ defmodule BB.Ufactory.Sensor.ForceTorqueTest do
 
     test "returns :ok even when enable command fails" do
       BB.Process
-      |> stub(:call, fn _robot, _controller, {:send_command, _} -> {:error, :closed} end)
+      |> stub(:call, fn _robot, _controller, {:disarm_request, _, {:send_command, _}}, _ ->
+        {:error, :closed}
+      end)
 
       opts = make_opts()
       assert :ok = ForceTorque.disarm(opts)
@@ -179,7 +193,7 @@ defmodule BB.Ufactory.Sensor.ForceTorqueTest do
 
     test "returns :ok even when controller process is unreachable" do
       BB.Process
-      |> stub(:call, fn _robot, _controller, _ -> raise "boom" end)
+      |> stub(:call, fn _robot, _controller, _, _ -> raise "boom" end)
 
       opts = make_opts()
       assert :ok = ForceTorque.disarm(opts)

@@ -28,6 +28,10 @@ defmodule TestRobot do
     ]
   }
 
+  @doc "Minimal topology for BB's outbound motion helpers."
+  @spec robot() :: map()
+  def robot, do: %{actuators: %{}}
+
   @doc "Returns the xArm6 model config map (joints, limits, max_speed_rads)."
   @spec model_config() :: map()
   def model_config, do: @xarm6_model_config
@@ -47,13 +51,13 @@ defmodule TestRobot do
   @doc """
   Creates a pre-populated ETS table with `joint_count` joint rows and one arm row.
 
-  Each joint row: `{index, current_position, current_torque, set_position}`
+  Each joint row: `{index, current_position, current_torque, set_position, set_velocity, arm_epoch}`
   Arm row: `{:arm, state, mode, tcp_pose}`
   """
   @spec make_ets(pos_integer()) :: :ets.table()
-  def make_ets(joint_count \\ 6) do
+  def make_ets(joint_count \\ joint_count()) do
     ets = :ets.new(:test_ets, [:public, :set])
-    for i <- 1..joint_count, do: :ets.insert(ets, {i, nil, nil, nil, nil})
+    for i <- 1..joint_count, do: :ets.insert(ets, {i, nil, nil, nil, nil, nil})
     :ets.insert(ets, {:arm, 0, 0, nil})
     ets
   end

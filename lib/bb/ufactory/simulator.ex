@@ -57,6 +57,7 @@ defmodule BB.Ufactory.Simulator do
     firmware's own kinematics) to probe the workspace.
   """
 
+  alias BB.Ufactory.CommandSocket
   alias BB.Ufactory.Protocol
   alias BB.Ufactory.Report
 
@@ -88,12 +89,7 @@ defmodule BB.Ufactory.Simulator do
   """
   @spec connect_command(opts()) :: {:ok, :gen_tcp.socket()} | {:error, term()}
   def connect_command(opts \\ []) do
-    :gen_tcp.connect(
-      String.to_charlist(host(opts)),
-      command_port(opts),
-      [:binary, active: false, packet: :raw],
-      @connect_timeout
-    )
+    connect(opts, command_port(opts), @connect_timeout)
   end
 
   @doc """
@@ -103,13 +99,33 @@ defmodule BB.Ufactory.Simulator do
   """
   @spec connect_report(opts()) :: {:ok, :gen_tcp.socket()} | {:error, term()}
   def connect_report(opts \\ []) do
+    connect(opts, report_port(opts), @connect_timeout)
+  end
+
+  defp connect(opts, port, timeout) do
     :gen_tcp.connect(
       String.to_charlist(host(opts)),
-      report_port(opts),
+      port,
       [:binary, active: false, packet: :raw],
-      @connect_timeout
+      timeout
     )
   end
+
+  defp with_socket({:ok, socket}, fun) do
+    fun.(socket)
+  after
+    :gen_tcp.close(socket)
+  end
+
+  defp with_socket({:error, _} = error, _fun), do: error
+
+  defp deadline(:infinity), do: :infinity
+  defp deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
+
+  defp remaining(:infinity, maximum), do: maximum
+
+  defp remaining(deadline, maximum),
+    do: min(max(0, deadline - System.monotonic_time(:millisecond)), maximum)
 
   # ── Readiness ───────────────────────────────────────────────────────────────
 
@@ -120,8 +136,10 @@ defmodule BB.Ufactory.Simulator do
   report stream produces a parseable frame. Returns `false` on any failure.
   """
   @spec available?(opts()) :: boolean()
-  def available?(opts \\ []) do
-    command_responding?(opts) and report_streaming?(opts)
+  def available?(opts \\ []), do: ready?(opts, :infinity)
+
+  defp ready?(opts, deadline) do
+    command_responding?(opts, deadline) and report_streaming?(opts, deadline)
   catch
     # A readiness probe answers false on ANY failure. The two-arity catch
     # covers all three kinds — :error (raised exceptions), :exit, :throw —
@@ -141,46 +159,41 @@ defmodule BB.Ufactory.Simulator do
   """
   @spec wait_until_ready(opts()) :: :ok | {:error, :timeout}
   def wait_until_ready(opts \\ []) do
-    timeout = Keyword.get(opts, :timeout, 60_000)
-    deadline = System.monotonic_time(:millisecond) + timeout
-    poll_until_ready(opts, deadline)
+    poll_until_ready(opts, deadline(Keyword.get(opts, :timeout, 60_000)))
   end
 
   defp poll_until_ready(opts, deadline) do
     cond do
-      available?(opts) ->
-        :ok
-
-      System.monotonic_time(:millisecond) > deadline ->
+      remaining(deadline, 1_000) == 0 ->
         {:error, :timeout}
 
+      ready?(opts, deadline) ->
+        :ok
+
       true ->
-        Process.sleep(1_000)
+        Process.sleep(remaining(deadline, 1_000))
         poll_until_ready(opts, deadline)
     end
   end
 
-  defp command_responding?(opts) do
-    with {:ok, socket} <- connect_command(opts),
-         :ok <- :gen_tcp.send(socket, Protocol.heartbeat()),
-         {:ok, data} <- :gen_tcp.recv(socket, 0, 2_000) do
-      :gen_tcp.close(socket)
-      match?({:ok, {0x0D, _, _}, _}, Protocol.parse_response(data))
-    else
-      _ -> false
-    end
+  defp command_responding?(opts, deadline) do
+    connection = connect(opts, command_port(opts), remaining(deadline, @connect_timeout))
+
+    result =
+      with_socket(connection, fn socket ->
+        with :ok <- :gen_tcp.send(socket, Protocol.heartbeat()) do
+          until = deadline(remaining(deadline, 2_000))
+          CommandSocket.receive_response(socket, 0, 0x0D, <<>>, until)
+        end
+      end)
+
+    match?({:ok, _, <<_state>>}, result)
   end
 
-  defp report_streaming?(opts) do
-    case connect_report(opts) do
-      {:ok, socket} ->
-        result = match?({:ok, _report, _rest}, read_report(socket, <<>>, 3_000))
-        :gen_tcp.close(socket)
-        result
-
-      _ ->
-        false
-    end
+  defp report_streaming?(opts, deadline) do
+    connection = connect(opts, report_port(opts), remaining(deadline, @connect_timeout))
+    result = with_socket(connection, &read_report(&1, <<>>, remaining(deadline, 3_000)))
+    match?({:ok, _, _}, result)
   end
 
   # ── Command socket helpers ──────────────────────────────────────────────────
@@ -204,7 +217,7 @@ defmodule BB.Ufactory.Simulator do
   Sends a command frame and returns the parsed response.
 
   Drains stale responses first, then sends `frame` (built with
-  `BB.Ufactory.Protocol`) and parses the reply, accumulating TCP segments
+  `BB.Ufactory.Protocol`) and matches the transaction and register, accumulating TCP segments
   until a complete frame arrives or `timeout` elapses. Returns
   `{:ok, {register, status, params}, rest}` or `{:error, reason}`
   (`{:error, :timeout}` when no complete response arrived in time).
@@ -219,30 +232,11 @@ defmodule BB.Ufactory.Simulator do
   @spec command(:gen_tcp.socket(), binary(), timeout()) ::
           {:ok, {byte(), byte(), binary()}, binary()} | {:error, term()}
   def command(socket, frame, timeout \\ 5_000) do
+    <<id::16, _::32, register, _::binary>> = frame
     drain(socket)
 
-    case :gen_tcp.send(socket, frame) do
-      :ok -> recv_response(socket, <<>>, System.monotonic_time(:millisecond) + timeout)
-      {:error, _reason} = error -> error
-    end
-  end
-
-  defp recv_response(socket, buffer, deadline) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    with true <- remaining > 0,
-         {:ok, data} <- :gen_tcp.recv(socket, 0, remaining) do
-      parse_or_continue(socket, buffer <> data, deadline)
-    else
-      false -> {:error, :timeout}
-      {:error, _reason} = error -> error
-    end
-  end
-
-  defp parse_or_continue(socket, buffer, deadline) do
-    case Protocol.parse_response(buffer) do
-      {:more} -> recv_response(socket, buffer, deadline)
-      other -> other
+    with :ok <- :gen_tcp.send(socket, frame) do
+      CommandSocket.receive_frame(socket, id, register, <<>>, deadline(timeout))
     end
   end
 
@@ -260,7 +254,10 @@ defmodule BB.Ufactory.Simulator do
   end
 
   @doc """
-  Brings the arm to a known-good, motion-ready state.
+  Sends the setup sequence for motion on the simulator.
+
+  Returns `{:error, reason}` on a send failure. A successful return means
+  all frames were sent. Check state and fault codes before moving.
 
   Sends the standard recovery sequence fire-and-forget: clean error, clean
   warning, enable motors, position-control mode, ready state. Options:
@@ -272,21 +269,24 @@ defmodule BB.Ufactory.Simulator do
     self_collision_check: true)` or leaving the option out on a fresh
     simulator. Defaults to leaving the current setting untouched.
   """
-  @spec prepare_arm(:gen_tcp.socket(), keyword()) :: :ok
+  @spec prepare_arm(:gen_tcp.socket(), keyword()) :: :ok | {:error, term()}
   def prepare_arm(socket, opts \\ []) do
-    send_frame(socket, Protocol.cmd_clean_error(0))
-    send_frame(socket, Protocol.cmd_clean_warn(1))
-    send_frame(socket, Protocol.cmd_enable(2, true))
-    send_frame(socket, Protocol.cmd_set_mode(3, 0))
+    with :ok <- send_frame(socket, Protocol.cmd_clean_error(0)),
+         :ok <- send_frame(socket, Protocol.cmd_clean_warn(1)),
+         :ok <- send_frame(socket, Protocol.cmd_enable(2, true)),
+         :ok <- send_frame(socket, Protocol.cmd_set_mode(3, 0)),
+         :ok <- configure_collision(socket, opts),
+         :ok <- send_frame(socket, Protocol.cmd_set_state(5, 0)) do
+      Process.sleep(300)
+      drain(socket)
+    end
+  end
 
+  defp configure_collision(socket, opts) do
     case Keyword.fetch(opts, :self_collision_check) do
       {:ok, enabled?} -> send_frame(socket, Protocol.cmd_set_self_collision_check(4, enabled?))
       :error -> :ok
     end
-
-    send_frame(socket, Protocol.cmd_set_state(5, 0))
-    Process.sleep(300)
-    drain(socket)
   end
 
   # ── Report stream helpers ───────────────────────────────────────────────────
@@ -302,14 +302,17 @@ defmodule BB.Ufactory.Simulator do
   @spec read_report(:gen_tcp.socket(), binary(), timeout()) ::
           {:ok, report(), binary()} | {:error, term()}
   def read_report(socket, buffer \\ <<>>, timeout \\ 2_000) do
+    read_before(socket, buffer, deadline(timeout))
+  end
+
+  defp read_before(socket, buffer, deadline) do
     case Report.parse_report(buffer) do
       {:ok, report, rest} ->
         {:ok, report, rest}
 
       {:more} ->
-        case :gen_tcp.recv(socket, 0, timeout) do
-          {:ok, data} -> read_report(socket, buffer <> data, timeout)
-          {:error, reason} -> {:error, reason}
+        with {:ok, data} <- CommandSocket.receive_before(socket, deadline) do
+          read_before(socket, buffer <> data, deadline)
         end
 
       {:error, reason} ->
@@ -338,12 +341,11 @@ defmodule BB.Ufactory.Simulator do
   @spec await_report(:gen_tcp.socket(), binary(), pos_integer(), (report() -> as_boolean(term()))) ::
           {:ok, report(), binary()} | {:error, term()}
   def await_report(socket, buffer, timeout, fun) do
-    deadline = System.monotonic_time(:millisecond) + timeout
-    do_await_report(socket, buffer, deadline, fun)
+    do_await_report(socket, buffer, deadline(timeout), fun)
   end
 
   defp do_await_report(socket, buffer, deadline, fun) do
-    with {:ok, report, rest} <- read_report(socket, buffer) do
+    with {:ok, report, rest} <- read_before(socket, buffer, deadline) do
       cond do
         fun.(report) -> {:ok, report, rest}
         System.monotonic_time(:millisecond) > deadline -> {:error, :timeout}
@@ -361,11 +363,9 @@ defmodule BB.Ufactory.Simulator do
   """
   @spec current_state(opts()) :: {:ok, report()} | {:error, term()}
   def current_state(opts \\ []) do
-    with {:ok, socket} <- connect_report(opts),
-         {:ok, report, _rest} <- read_report(socket) do
-      :gen_tcp.close(socket)
-      {:ok, report}
-    end
+    with_socket(connect_report(opts), fn socket ->
+      with {:ok, report, _rest} <- read_report(socket), do: {:ok, report}
+    end)
   end
 
   # ── Workspace probing ───────────────────────────────────────────────────────

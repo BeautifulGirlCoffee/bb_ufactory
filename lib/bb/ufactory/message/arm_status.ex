@@ -7,8 +7,8 @@ defmodule BB.Ufactory.Message.ArmStatus do
   Arm state and mode snapshot from the xArm real-time report.
 
   Published by `BB.Ufactory.Controller` to `[:sensor, controller_name, :arm_status]`
-  whenever the arm's `state`, `mode`, `error_code`, or `warn_code` changes between
-  consecutive report frames.
+  when the reported `state` or `mode` changes or a `GET_ERROR` poll changes
+  the `error_code` or `warn_code` after the first report.
 
   ## Fields
 

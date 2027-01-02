@@ -53,10 +53,16 @@ defmodule BB.Ufactory.Sensor.ForceTorque do
   require Logger
 
   alias BB.Ufactory.Accessory
+  alias BB.Ufactory.CommandSocket
   alias BB.Ufactory.Message.Wrench
   alias BB.Ufactory.Protocol
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
+
+  # The hardware binding and the sensor or joint configuration are fixed
+  # for this process. A changed binding requires a controlled restart.
+  @impl BB.Sensor
+  def handle_options(_opts, _state), do: {:error, :restart_required}
 
   @impl BB.Sensor
   def init(opts) do
@@ -90,6 +96,12 @@ defmodule BB.Ufactory.Sensor.ForceTorque do
 
     BB.subscribe(bb.robot, [:sensor, controller, :wrench])
 
+    BB.Safety.register(__MODULE__,
+      robot: bb.robot,
+      path: bb.path,
+      opts: [bb: bb, controller: controller]
+    )
+
     {:ok, %{bb: bb, controller: controller}}
   end
 
@@ -101,12 +113,7 @@ defmodule BB.Ufactory.Sensor.ForceTorque do
     controller = Keyword.fetch!(opts, :controller)
     frame = Protocol.cmd_ft_sensor_enable(0, false)
 
-    try do
-      BB.Process.call(bb.robot, controller, {:send_command, frame})
-    catch
-      _, _ -> :ok
-    end
-
+    _ = CommandSocket.disarm_call(bb.robot, controller, {:send_command, frame})
     :ok
   end
 
@@ -122,7 +129,10 @@ defmodule BB.Ufactory.Sensor.ForceTorque do
   # ── handle_info — forward Wrench from controller pubsub ─────────────────────
 
   @impl BB.Sensor
-  def handle_info({:bb, [:sensor, _, :wrench], %BB.Message{payload: %Wrench{}} = msg}, state) do
+  def handle_info(
+        {:bb, [:sensor, controller, :wrench], %BB.Message{payload: %Wrench{}} = msg},
+        %{controller: controller} = state
+      ) do
     BB.publish(state.bb.robot, [:sensor | state.bb.path], msg)
     {:noreply, state}
   end

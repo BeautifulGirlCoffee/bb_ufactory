@@ -99,6 +99,11 @@ defmodule BB.Ufactory.Sensor.Collision do
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
 
+  # The hardware binding and the sensor or joint configuration are fixed
+  # for this process. A changed binding requires a controlled restart.
+  @impl BB.Sensor
+  def handle_options(_opts, _state), do: {:error, :restart_required}
+
   @impl BB.Sensor
   def init(opts) do
     bb = Keyword.fetch!(opts, :bb)
@@ -110,6 +115,7 @@ defmodule BB.Ufactory.Sensor.Collision do
     maybe_send_config(bb, controller, sensitivity, rebound, self_collision_check)
 
     BB.subscribe(bb.robot, [:sensor, controller, :arm_status])
+    BB.Safety.register(__MODULE__, robot: bb.robot, path: bb.path)
 
     {:ok, %{bb: bb, controller: controller}}
   end
@@ -127,9 +133,9 @@ defmodule BB.Ufactory.Sensor.Collision do
 
   @impl BB.Sensor
   def handle_info(
-        {:bb, [:sensor, _, :arm_status],
+        {:bb, [:sensor, controller, :arm_status],
          %BB.Message{payload: %ArmStatus{error_code: code}} = msg},
-        state
+        %{controller: controller} = state
       )
       when code in @collision_codes do
     BB.publish(state.bb.robot, [:sensor | state.bb.path], msg)

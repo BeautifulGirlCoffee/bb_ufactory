@@ -13,6 +13,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- changelog -->
 
+## v0.3.0 (2027-01-01)
+
+### Migrating to BB 0.39
+
+- Require Beam Bots `~> 0.39.0` and update the dependency lock and CI runtime.
+- **Review the fault policy before operating hardware.** Unsuppressed hardware
+  errors now latch an armed session in `:error` by default. The post-clear
+  grace period defaults to zero. Applications with their own fault response
+  can opt into `hardware_fault_action: :report`.
+- Watch for report loss throughout an armed session, including Cartesian use
+  and idle periods. Controller loss and prolonged report loss revoke motion
+  and request disarm for the failed epoch. Recovery requires a new arm.
+- Register all disarm callbacks. Allow BB work and parking to run without
+  prematurely stopping the arm. Retry accessory disable over a fresh
+  connection on transport failure.
+- Enforce motor profile limits and publish `BeginMotion` with BB's joint
+  frame and transmission conventions. Refuse stale joint braking and
+  out-of-range track stops. Validate settings before writing to hardware.
+
+### Added
+
+- `BB.Ufactory.await_ready/3`, `move_cartesian/4` with correlated direct
+  refusals, `to_geometry/1` and `feedback_health/2`. Keep native units by
+  default and support explicit SI conversion for calibrated accessories
+  and Cartesian commands.
+- Disarmed parameter updates, labeled loop telemetry and ordered report
+  timestamps. Add a joint source, velocity, wrench filtering and contact
+  estimators, with examples of BB reactions and signal loss handling.
+- Simulator probes now handle fragmented replies, discard unrelated
+  transactions and respect readiness and report deadlines.
+  `Simulator.prepare_arm/2` returns an error on a failed write.
+- Nominal xArm6 kinematics, URDF export, optional collision boxes and
+  firmware comparisons at three nonzero poses.
+- Enforce Plumbline's Type checked standard in `mix check --no-retry` and CI.
+  Add API and behavior contracts, an executable xArm6 geometry example,
+  report load and timing tests, and packaged usage rules. Increase the
+  ExCoveralls minimum from 90% to 99% and include registers and robot code.
+  Require 98% native Mix coverage and zero duplicate blocks in ExDNA.
+- Separate controller hardware setup and independent disarm confirmation
+  into internal modules. Document the complete register list.
+
+See [feedback and safety](documentation/tutorials/04-feedback-and-safety.md)
+and [xArm6 geometry](documentation/tutorials/05-xarm6-geometry.md).
+
 ## v0.2.2 (2026-11-25)
 
 - Encode workspace fences in firmware order and verify all six limits through

@@ -9,7 +9,7 @@ defmodule BB.Ufactory.MixProject do
   Beam Bots integration for UFactory xArm robotic arms.
   """
 
-  @version "0.2.2"
+  @version "0.3.0"
 
   def project do
     [
@@ -25,6 +25,7 @@ defmodule BB.Ufactory.MixProject do
       package: package(),
       start_permanent: Mix.env() == :prod,
       test_coverage: [tool: ExCoveralls],
+      test_ignore_filters: [~r"^test/plumbline/standard\.exs$"],
       version: @version
     ]
   end
@@ -45,6 +46,8 @@ defmodule BB.Ufactory.MixProject do
       # Public package owned by the beautifulgirlcoffee organization on
       # hex.pm (published via an org-owned key; the org is the package
       # owner, not a private repository).
+      files:
+        ~w(lib .formatter.exs mix.exs README.md CHANGELOG.md LICENSE LICENSES usage-rules.md),
       maintainers: ["Holden Oullette"],
       licenses: ["Apache-2.0"],
       links: %{
@@ -63,9 +66,27 @@ defmodule BB.Ufactory.MixProject do
   defp docs do
     [
       main: "readme",
+      # TestRobot is only compiled in development and test builds.
+      filter_modules: fn module, _metadata -> module != TestRobot end,
       extras:
         ["README.md", "CHANGELOG.md"]
         |> Enum.concat(Path.wildcard("documentation/**/*.{md,livemd,cheatmd}")),
+      groups_for_modules: [
+        "Driver and robots": [
+          BB.Ufactory,
+          BB.Ufactory.Controller,
+          BB.Ufactory.FeedbackHealth,
+          BB.Ufactory.Model,
+          BB.Ufactory.Robots.XArm6
+        ],
+        Actuators: ~r/^BB\.Ufactory\.Actuator\./,
+        Sensors: ~r/^BB\.Ufactory\.Sensor\./,
+        Estimators: ~r/^BB\.Ufactory\.Estimator\./,
+        Messages: ~r/^BB\.Ufactory\.Message\./,
+        Protocol: [BB.Ufactory.Protocol, BB.Ufactory.Registers, BB.Ufactory.Report],
+        Errors: ~r/^BB\.Error\.Protocol\.Ufactory\./,
+        Simulation: [BB.Ufactory.Simulator, BB.Ufactory.SimulatorCase, Mix.Tasks.BbUfactory.Sim]
+      ],
       groups_for_extras: [
         Tutorials: ~r/tutorials\//
       ],
@@ -80,7 +101,7 @@ defmodule BB.Ufactory.MixProject do
 
   defp deps do
     [
-      {:bb, "~> 0.33.2"},
+      {:bb, "~> 0.39.0"},
 
       # dev/test
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
@@ -88,11 +109,13 @@ defmodule BB.Ufactory.MixProject do
       {:doctor, "~> 0.22", only: [:dev, :test], runtime: false},
       {:ex_check, "~> 0.16", only: [:dev, :test], runtime: false},
       {:excoveralls, "~> 0.18", only: :test},
+      {:ex_dna, "~> 1.6", only: [:dev, :test], runtime: false},
       {:ex_doc, ">= 0.0.0", only: [:dev, :test], runtime: false},
       {:git_ops, "~> 2.9", only: [:dev, :test], runtime: false},
       {:igniter, "~> 0.7", only: [:dev, :test], runtime: false},
       {:mimic, "~> 2.3", only: :test, runtime: false},
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
+      {:plumbline, "~> 0.9.0", only: [:dev, :test], runtime: false},
       {:reach, "~> 2.8", only: [:dev, :test], runtime: false},
       {:sobelow, "~> 0.14", only: [:dev, :test], runtime: false},
       {:stream_data, "~> 1.1", only: [:dev, :test]}

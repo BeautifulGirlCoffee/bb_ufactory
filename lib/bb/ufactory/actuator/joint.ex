@@ -10,7 +10,8 @@ defmodule BB.Ufactory.Actuator.Joint do
   command, the actuator clamps the angle to joint limits and writes the target
   `set_position` into the controller's ETS table. The controller's 100 Hz loop
   reads all pending `set_position` values and batches them into a single
-  `cmd_move_joints` frame.
+  `cmd_move_joints` frame. Motor profiles can narrow the factory bounds.
+  The slowest applicable speed and acceleration limits govern the batch.
 
   All command transports (`BB.Actuator.set_position/4` over pubsub, direct
   cast, synchronous call) converge on `c:BB.Actuator.handle_command/2` —
@@ -25,9 +26,11 @@ defmodule BB.Ufactory.Actuator.Joint do
     the firmware decelerates the joint and it stays put. If no report frame
     has arrived yet, the pending target is cleared instead — nothing has been
     dispatched, so clearing it cancels the motion.
-  - `Command.Hold` — same latch as `Stop`; in position mode, holding the
-    current angle actively resists external force. Refused when the current
-    position is unknown (no report frame yet).
+  - `Command.Hold` — same latch as `Stop`. If the position is unknown,
+    discard the pending target and refuse the hold.
+
+  Both braking commands discard pending targets and return an error
+  when the last measured position is stale.
 
   Per-joint "passive" stop does not exist on this hardware (motor enable is
   arm-wide), so both `Stop` and `Hold` brake at the current position. Making
@@ -42,9 +45,9 @@ defmodule BB.Ufactory.Actuator.Joint do
 
   ## ETS Write
 
-  The actuator reads the current ETS row first to preserve `current_position`
-  and `current_torque` written by the controller's report socket handler, then
-  writes only the `set_position` field.
+  The actuator checks the session epoch and updates only the target,
+  velocity and epoch fields atomically. The report handler owns position
+  and torque feedback.
 
   ## BeginMotion
 
@@ -69,12 +72,19 @@ defmodule BB.Ufactory.Actuator.Joint do
 
   require Logger
 
+  alias BB.Actuator.MotorProfile
   alias BB.Error.Protocol.Ufactory.CommandFailed
   alias BB.Message
-  alias BB.Message.Actuator.BeginMotion
   alias BB.Message.Actuator.Command
+  alias BB.Ufactory.ArmSession
+  alias BB.Ufactory.Options
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
+
+  # The hardware binding and the sensor or joint configuration are fixed
+  # for this process. A changed binding requires a controlled restart.
+  @impl BB.Actuator
+  def handle_options(_opts, _state), do: {:error, :restart_required}
 
   @impl BB.Actuator
   def init(opts) do
@@ -100,20 +110,10 @@ defmodule BB.Ufactory.Actuator.Joint do
         {:stop, {:unsupported_transmission, List.last(bb.path)}}
 
       true ->
+        profile = Keyword.get(opts, :motor_profile) || %MotorProfile{}
         model_limits = Enum.at(model_config.limits, joint - 1)
-        limits = intersect_topology_limits(opts, model_limits)
-        max_speed = model_config.max_speed_rads
-
-        state = %{
-          bb: bb,
-          joint: joint,
-          controller: controller,
-          ets: ets,
-          limits: limits,
-          max_speed: max_speed
-        }
-
-        {:ok, state}
+        state = %{bb: bb, joint: joint, controller: controller, ets: ets}
+        configure_limits(state, profile, model_limits, model_config.max_speed_rads)
     end
   end
 
@@ -136,45 +136,78 @@ defmodule BB.Ufactory.Actuator.Joint do
   # ── handle_command/2 — all transports converge here ─────────────────────────
 
   @impl BB.Actuator
-  def handle_command(%Message{payload: %Command.Position{} = cmd, arm_epoch: epoch}, state) do
-    {:noreply, apply_position_command(cmd, epoch, state)}
+  def handle_command(%Message{arm_epoch: epoch} = message, state) do
+    # Pin this command to the current table, keeping its registered name
+    # in long-lived state for future arm sessions.
+    with {:ok, table} <- ArmSession.table(state.ets, epoch),
+         :ok <- apply_command(message, %{state | ets: table}) do
+      {:noreply, state}
+    else
+      :error -> {:reply, CommandFailed.reply(:motion, :inactive_arm_epoch), state}
+      {:error, _} = error -> {:reply, error, state}
+    end
+  rescue
+    # The controller can die between the epoch check and the ETS write.
+    ArgumentError -> {:reply, CommandFailed.reply(:motion, :controller_unavailable), state}
+  end
+
+  defp apply_command(message, state) do
+    # Refresh the limits before the target in case the controller and its
+    # table were replaced. Stop/Hold use the same profile as Position.
+    :ets.insert(
+      state.ets,
+      {{:rate_limits, state.joint}, {state.max_speed, state[:max_acceleration]}}
+    )
+
+    dispatch(message, state)
+  end
+
+  defp dispatch(%Message{payload: %Command.Position{} = cmd, arm_epoch: epoch}, state) do
+    apply_position_command(cmd, epoch, state)
   end
 
   # Both :immediate and :decelerate stop modes brake at the current position —
   # the firmware's own planner always decelerates smoothly, so the distinction
   # has no hardware expression here.
-  def handle_command(%Message{payload: %Command.Stop{}, arm_epoch: epoch}, state) do
+  defp dispatch(%Message{payload: %Command.Stop{}, arm_epoch: epoch}, state) do
     case brake_at_current(state, epoch) do
       :ok ->
-        {:noreply, state}
+        :ok
 
       :no_feedback ->
         # No report frame yet means the loop has never dispatched a move
         # (it skips ticks while any joint's position is unknown), so
         # clearing the pending target cancels the motion outright.
         clear_set_position(state.ets, state.joint)
-        {:noreply, state}
+
+      :stale ->
+        CommandFailed.reply(:stop, :stale_feedback)
     end
   end
 
-  def handle_command(%Message{payload: %Command.Hold{}, arm_epoch: epoch}, state) do
+  defp dispatch(%Message{payload: %Command.Hold{}, arm_epoch: epoch}, state) do
     case brake_at_current(state, epoch) do
       :ok ->
-        {:noreply, state}
+        :ok
 
       :no_feedback ->
-        # Logged because pubsub/cast delivery discards the error reply — a
-        # refused brake must leave a trace somewhere.
+        # A pending target must not start moving when the first report
+        # arrives after an unsuccessful Hold.
+        clear_set_position(state.ets, state.joint)
+        # Log for callers that did not request a correlated rejection.
         Logger.warning(
           "[BB.Ufactory.Actuator.Joint] J#{state.joint} Hold refused: current position unknown"
         )
 
-        {:reply, CommandFailed.reply(:hold, :position_unknown), state}
+        CommandFailed.reply(:hold, :position_unknown)
+
+      :stale ->
+        CommandFailed.reply(:hold, :stale_feedback)
     end
   end
 
-  def handle_command(%Message{payload: payload}, state) do
-    {:reply, {:error, {:unsupported_command, payload.__struct__}}, state}
+  defp dispatch(%Message{payload: payload}, _state) do
+    {:error, {:unsupported_command, payload.__struct__}}
   end
 
   # ── Private helpers ──────────────────────────────────────────────────────────
@@ -186,14 +219,19 @@ defmodule BB.Ufactory.Actuator.Joint do
   # firmware enforces the factory limits regardless). Hand-built option
   # lists (tests, scripts) carry no profile — fall back to the model limits.
   # Motor space equals joint space here because init refuses transmissions.
-  defp intersect_topology_limits(opts, {model_lower, model_upper} = model_limits) do
-    case Keyword.get(opts, :motor_profile) do
-      %BB.Actuator.MotorProfile{motor_lower: lower, motor_upper: upper}
-      when is_number(lower) and is_number(upper) ->
-        {max(model_lower, lower * 1.0), min(model_upper, upper * 1.0)}
+  defp configure_limits(state, profile, {model_lower, model_upper}, model_speed) do
+    lower = max(model_lower, profile.motor_lower || model_lower)
+    upper = min(model_upper, profile.motor_upper || model_upper)
+    speed = min(model_speed, profile.motor_velocity_limit || model_speed)
+    accel = profile.motor_acceleration_limit
 
-      _ ->
-        model_limits
+    if lower <= upper and Options.rate?(speed) and (is_nil(accel) or Options.rate?(accel)) do
+      BB.Safety.register(__MODULE__, robot: state.bb.robot, path: state.bb.path)
+
+      {:ok,
+       Map.merge(state, %{limits: {lower, upper}, max_speed: speed, max_acceleration: accel})}
+    else
+      {:stop, {:invalid_joint_limits, state.joint}}
     end
   end
 
@@ -222,7 +260,7 @@ defmodule BB.Ufactory.Actuator.Joint do
     # speed for the whole batch, so the loop uses the slowest pending hint.
     cur_pos = write_set_position(state.ets, state.joint, clamped, cmd.velocity, epoch)
     publish_begin_motion(cmd, clamped, cur_pos, state)
-    state
+    :ok
   end
 
   # Latches the joint's current reported position as its target, so the 100 Hz
@@ -233,8 +271,16 @@ defmodule BB.Ufactory.Actuator.Joint do
   defp brake_at_current(state, epoch) do
     case :ets.lookup(state.ets, state.joint) do
       [{_joint, cur_pos, _cur_torq, _sp, _sv, _epoch}] when is_number(cur_pos) ->
-        write_set_position(state.ets, state.joint, cur_pos, nil, epoch)
-        :ok
+        expiry = :ets.lookup_element(state.ets, :feedback_until, 2, nil)
+
+        if is_integer(expiry) and System.monotonic_time(:millisecond) <= expiry do
+          write_set_position(state.ets, state.joint, cur_pos, nil, epoch)
+          :ok
+        else
+          # Do not resume the old target if reports come back.
+          clear_set_position(state.ets, state.joint)
+          :stale
+        end
 
       _ ->
         :no_feedback
@@ -272,31 +318,18 @@ defmodule BB.Ufactory.Actuator.Joint do
   defp publish_begin_motion(%Command.Position{} = cmd, target, cur_pos, state) do
     initial = cur_pos || target
     travel = abs(target - initial)
-    # Estimate travel time (ms); clamp denominator to avoid division by zero.
-    travel_ms = round(travel / max(state.max_speed, 0.001) * 1000)
+    speed = min(max(cmd.velocity || state.max_speed, 0.01), state.max_speed)
+    travel_ms = round(travel / speed * 1000)
     expected_arrival = System.monotonic_time(:millisecond) + travel_ms
 
-    actuator_name = List.last(state.bb.path)
+    fields = [
+      initial_position: initial * 1.0,
+      target_position: target * 1.0,
+      expected_arrival: expected_arrival,
+      command_type: :position
+    ]
 
-    extra = if cmd.command_id, do: [command_id: cmd.command_id], else: []
-
-    case Message.new(
-           BeginMotion,
-           actuator_name,
-           [
-             initial_position: initial * 1.0,
-             target_position: target * 1.0,
-             expected_arrival: expected_arrival,
-             command_type: :position
-           ] ++ extra
-         ) do
-      {:ok, msg} ->
-        BB.publish(state.bb.robot, [:actuator | state.bb.path], msg)
-
-      {:error, reason} ->
-        Logger.warning(
-          "[BB.Ufactory.Actuator.Joint] J#{state.joint} failed to build BeginMotion: #{inspect(reason)}"
-        )
-    end
+    fields = if cmd.command_id, do: Keyword.put(fields, :command_id, cmd.command_id), else: fields
+    BB.Actuator.publish_begin_motion(state.bb.robot, state.bb.path, fields)
   end
 end

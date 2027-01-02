@@ -11,7 +11,7 @@ This tutorial walks you through connecting a UFactory xArm6 to the
 
 ## Prerequisites
 
-- Elixir 1.19+ and Mix
+- Elixir 1.20+ and Mix
 - A UFactory xArm arm reachable on your network (or just a machine to run simulation)
 - The arm's IP address (check UFactory's xArm Studio or your router's DHCP table)
 
@@ -22,13 +22,14 @@ Add `bb_ufactory` to your `mix.exs` dependencies:
 ```elixir
 def deps do
   [
-    {:bb, "~> 0.33.2"},
-    {:bb_ufactory, "~> 0.2"}
+    {:bb_ufactory, "~> 0.3.0"}
   ]
 end
 ```
 
-Then fetch:
+Mix fetches Beam Bots `~> 0.39.0` with the driver. If you're upgrading
+from `bb_ufactory` 0.2, review the [changes to fault handling and feedback](04-feedback-and-safety.md)
+before operating an arm.
 
 ```bash
 mix deps.get
@@ -79,16 +80,23 @@ defmodule MyRobot do
   use BB
   import BB.Unit
 
-  controller :xarm, {BB.Ufactory.Controller,
-    host: "192.168.1.111",
-    model: :xarm6,
-    loop_hz: 100
-  }
+  controllers do
+    controller :xarm, {BB.Ufactory.Controller,
+      host: "192.168.1.111",
+      model: :xarm6,
+      loop_hz: 100
+    }, simulation: :mock
+  end
 
   topology do
     link :base do
       joint :j1 do
         type :revolute
+        axis do
+        end
+        origin do
+          z ~u(267 millimeter)
+        end
         limit do
           lower ~u(-360 degree)
           upper ~u(360 degree)
@@ -100,6 +108,11 @@ defmodule MyRobot do
         link :link1 do
           joint :j2 do
             type :revolute
+            axis do
+            end
+            origin do
+              roll ~u(-90 degree)
+            end
             limit do
               lower ~u(-118 degree)
               upper ~u(120 degree)
@@ -111,6 +124,12 @@ defmodule MyRobot do
             link :link2 do
               joint :j3 do
                 type :revolute
+                axis do
+                end
+                origin do
+                  x ~u(53.5 millimeter)
+                  y ~u(-284.5 millimeter)
+                end
                 limit do
                   lower ~u(-225 degree)
                   upper ~u(11 degree)
@@ -122,6 +141,13 @@ defmodule MyRobot do
                 link :link3 do
                   joint :j4 do
                     type :revolute
+                    axis do
+                    end
+                    origin do
+                      x ~u(77.5 millimeter)
+                      z ~u(342.5 millimeter)
+                      roll ~u(-90 degree)
+                    end
                     limit do
                       lower ~u(-360 degree)
                       upper ~u(360 degree)
@@ -133,6 +159,11 @@ defmodule MyRobot do
                     link :link4 do
                       joint :j5 do
                         type :revolute
+                        axis do
+                        end
+                        origin do
+                          roll ~u(90 degree)
+                        end
                         limit do
                           lower ~u(-97 degree)
                           upper ~u(180 degree)
@@ -144,6 +175,13 @@ defmodule MyRobot do
                         link :link5 do
                           joint :j6 do
                             type :revolute
+                            axis do
+                            end
+                            origin do
+                              x ~u(76 millimeter)
+                              z ~u(97 millimeter)
+                              roll ~u(-90 degree)
+                            end
                             limit do
                               lower ~u(-360 degree)
                               upper ~u(360 degree)
@@ -170,6 +208,10 @@ defmodule MyRobot do
 end
 ```
 
+The local offsets above account for BB 0.39's transform order. See
+[xArm6 geometry](05-xarm6-geometry.md) before exporting the robot or
+comparing a tool pose with the flange.
+
 ## Running in Simulation
 
 Before connecting real hardware, verify the robot definition is correct by
@@ -185,25 +227,25 @@ and `BeginMotion` messages are published, but no TCP connections are opened.
 ## Arming and Moving a Joint
 
 ```elixir
-# 1. Arm the robot (enables the joint motors on hardware)
+# In the kinematic simulation started above
 :ok = BB.Safety.arm(MyRobot)
-
-# 2. Move joint 1 to 45° (in radians: π/4 ≈ 0.785 rad)
 :ok = BB.Actuator.set_position(MyRobot, :j1_motor, :math.pi() / 4)
 
-# 3. Disarm when done
+# Observe feedback and disarm when finished
 :ok = BB.Safety.disarm(MyRobot)
 ```
 
-On hardware, `BB.Safety.arm/1` sends the enable command over port 502 and the arm
-transitions from idle to ready. `BB.Safety.disarm/1` requests the configured stop
-or motor disable.
+On hardware or a firmware simulator, call `BB.Ufactory.await_ready(MyRobot)`
+after arming and before issuing motion. BB starts the arm session before
+the controller has finished sending setup frames. Check the result and
+request disarm if setup fails. Review [Feedback and safety](04-feedback-and-safety.md)
+for the new fault defaults and operator recovery.
 
 If BB reports `{:error, {:disarm_failed, failures}}`, the driver could not
 confirm disarm. Use the reported failure to diagnose the command connection
 or firmware state. After verifying the hardware is safe and restoring
 connectivity, an operator can call `BB.Safety.force_disarm/1` to acknowledge
-the fault. BB 0.33.2 restarts a stopped topology and returns it to
+the fault. BB restarts a stopped topology and returns it to
 `:disarmed` when reconnect succeeds.
 
 ## Subscribing to Joint State

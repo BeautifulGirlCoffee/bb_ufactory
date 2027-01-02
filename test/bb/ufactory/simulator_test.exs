@@ -156,12 +156,39 @@ defmodule BB.Ufactory.SimulatorTest do
   describe "firmware kinematics" do
     setup do
       {:ok, socket} = connect_command()
-      prepare_arm(socket)
+      :ok = prepare_arm(socket)
       on_exit(fn -> :gen_tcp.close(socket) end)
       %{socket: socket}
     end
 
     if @model == :xarm6 do
+      alias BB.Robot.Kinematics
+      alias BB.Ufactory.Robots.XArm6
+
+      test "BB and the firmware agree on flange position and orientation", %{socket: socket} do
+        robot = XArm6.robot()
+
+        for angles <- [
+              [0.17, -0.35, -0.75, 0.41, 0.5, -0.18],
+              [-0.8, 0.45, -1.9, -0.4, 1.18, 1.4],
+              [1.5, -0.5, -0.31, 1.25, -0.35, -2.7]
+            ] do
+          assert {:ok, {0x2C, _status, params}, _rest} =
+                   command(socket, Protocol.cmd_get_fk(0, angles))
+
+          assert {:ok, {x, y, z, roll, pitch, yaw}} = Protocol.parse_fk_response(params)
+
+          pose = CartesianPose.new!(:xarm, x: x, y: y, z: z, roll: roll, pitch: pitch, yaw: yaw)
+          firmware = BB.Ufactory.to_geometry(pose).payload.transform
+          positions = Map.new(Enum.zip([:j1, :j2, :j3, :j4, :j5, :j6], angles))
+          model = Kinematics.forward_kinematics(robot, positions, :link6)
+
+          for index <- 0..11 do
+            assert_in_delta elem(model.m, index), elem(firmware.m, index), 0.001
+          end
+        end
+      end
+
       test "FK of the zero pose matches the xArm6 kinematic model", %{socket: socket} do
         assert {:ok, {0x2C, _status, params}, _rest} =
                  command(socket, Protocol.cmd_get_fk(0, List.duplicate(0.0, 6)))
@@ -257,7 +284,7 @@ defmodule BB.Ufactory.SimulatorTest do
     test "moves J1 and observes it in the report stream" do
       {:ok, cmd} = connect_command()
       {:ok, report} = connect_report()
-      prepare_arm(cmd)
+      :ok = prepare_arm(cmd)
 
       {:ok, initial, rest} = read_report(report)
       initial_angles = Enum.take(initial.angles, @joints)
@@ -300,14 +327,14 @@ defmodule BB.Ufactory.SimulatorTest do
       on_exit(fn ->
         try do
           {:ok, sock} = connect_command()
-          prepare_arm(sock, self_collision_check: true)
+          :ok = prepare_arm(sock, self_collision_check: true)
           :gen_tcp.close(sock)
         catch
           _, _ -> :ok
         end
       end)
 
-      prepare_arm(cmd, self_collision_check: false)
+      :ok = prepare_arm(cmd, self_collision_check: false)
 
       zero = List.duplicate(0.0, @joints)
       {:ok, _first, rest} = read_report(report)
@@ -345,7 +372,7 @@ defmodule BB.Ufactory.SimulatorTest do
       assert abs(halted) <= abs(bound) + 0.02
 
       # Cleanup: clear the fault and return to zero so later tests start sane.
-      prepare_arm(cmd)
+      :ok = prepare_arm(cmd)
       :ok = :gen_tcp.send(cmd, Protocol.cmd_move_joints(12, zero, 1.5, 15.0))
       Process.sleep(3_000)
 
@@ -366,7 +393,7 @@ defmodule BB.Ufactory.SimulatorTest do
     test "cmd_stop halts an in-flight move short of its target and clears the queue" do
       {:ok, cmd} = connect_command()
       {:ok, report} = connect_report()
-      prepare_arm(cmd)
+      :ok = prepare_arm(cmd)
 
       {:ok, initial, rest} = read_report(report)
       initial_angles = Enum.take(initial.angles, @joints)
@@ -401,7 +428,7 @@ defmodule BB.Ufactory.SimulatorTest do
       assert_in_delta hd(later.angles), halted_j1, 0.05
 
       # SET_STATE 0 (motion) re-enables the arm; return to the initial pose.
-      prepare_arm(cmd)
+      :ok = prepare_arm(cmd)
       {:ok, _first, rest2} = read_report(report)
       :ok = :gen_tcp.send(cmd, Protocol.cmd_move_joints(12, initial_angles, 0.8, 8.0))
 
@@ -540,12 +567,14 @@ defmodule BB.Ufactory.SimulatorTest do
                      5_000
 
       assert length(js.positions) == @joints
+      assert {:ok, %{report: :fresh}} = BB.Ufactory.feedback_health(Robot)
     end
 
     test "arms, moves J1 through the actuator, and observes convergence" do
       BB.subscribe(Robot, [:sensor, :xarm])
 
       assert :ok = BB.Safety.arm(Robot)
+      assert :ok = BB.Ufactory.await_ready(Robot)
       # Let the arm sequence (clean/enable/mode/state) land in the firmware.
       Process.sleep(1_000)
 
@@ -564,34 +593,26 @@ defmodule BB.Ufactory.SimulatorTest do
     test "Cartesian commands must carry the current arm epoch" do
       BB.subscribe(Robot, [:sensor, :xarm, :tcp_pose])
       assert :ok = BB.Safety.arm(Robot)
+      assert :ok = BB.Ufactory.await_ready(Robot)
 
       assert_receive {:bb, [:sensor, :xarm, :tcp_pose],
                       %BB.Message{payload: %CartesianPose{} = pose}},
                      5_000
 
-      message =
-        BB.Message.new!(CartesianMove, :cartesian,
-          x: pose.x,
-          y: pose.y,
-          z: pose.z,
-          roll: pose.roll,
-          pitch: pose.pitch,
-          yaw: pose.yaw
-        )
+      attrs = [x: pose.x, y: pose.y, z: pose.z, roll: pose.roll, pitch: pose.pitch, yaw: pose.yaw]
+      message = CartesianMove.new!(:cartesian, attrs)
 
       assert {:error, %BB.Error.State.StaleEpoch{}} =
                BB.call(Robot, :cartesian, {:command, message})
 
-      assert {:ok, epoch} = BB.Safety.epoch(Robot)
-
-      assert {:ok, :accepted} =
-               BB.call(Robot, :cartesian, {:command, %{message | arm_epoch: epoch}})
+      assert {:ok, :accepted} = BB.Ufactory.move_cartesian(Robot, :cartesian, attrs)
     end
 
     test "Stop through the actuator brakes J1 short of its target and holds" do
       BB.subscribe(Robot, [:sensor, :xarm])
 
       assert :ok = BB.Safety.arm(Robot)
+      assert :ok = BB.Ufactory.await_ready(Robot)
       Process.sleep(1_000)
 
       assert_receive {:bb, _, %BB.Message{payload: %BB.Message.Sensor.JointState{} = js0}},

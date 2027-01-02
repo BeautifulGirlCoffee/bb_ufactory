@@ -35,12 +35,22 @@ defmodule BB.Ufactory.Controller do
   ## Safety
 
   On arm transition → `:armed`, the controller runs the full xArm init
-  sequence: `cmd_clean_error` → `cmd_enable(true)` → `cmd_set_mode(0)` →
-  `cmd_set_state(0)`. On any transition away from `:armed` it sends
-  `cmd_enable(false)` (hold) or `cmd_stop` depending on `disarm_action`.
+  sequence with optional `cmd_clean_error` → `cmd_enable(true)` → `cmd_set_mode(0)` →
+  `cmd_set_state(0)`. When BB Safety begins disarming it sends
+  `cmd_enable(false)` (motor disable for `:hold`) or `cmd_stop` depending on `disarm_action`.
+
+  Ordinary command activity and pre-disarm work do not end an arm session.
+  Loss of an armed controller, prolonged loss of feedback while armed and,
+  by default, unsuppressed hardware faults fence motion and latch BB in
+  `:error`. Inspect the hardware before acknowledging any latch.
 
   The `disarm/1` safety callback opens a **fresh** TCP connection so it can
-  send `cmd_stop` even if the GenServer process has crashed. It never raises.
+  request the configured action even if the GenServer process has crashed.
+  It returns an error to BB if the operation cannot be confirmed.
+
+  Killing the BB safety process can bypass its callbacks. A still-armed
+  driver makes a final unconfirmed attempt on its own socket when the
+  supervisor shuts it down. Verify the hardware after such a failure.
   """
 
   use BB.Controller,
@@ -51,17 +61,17 @@ defmodule BB.Ufactory.Controller do
         doc: "IP address or hostname of the xArm controller"
       ],
       port: [
-        type: :pos_integer,
+        type: {:custom, BB.Ufactory.Options, :bounded_integer, [65_535]},
         default: 502,
         doc: "Command socket port (default: 502)"
       ],
       report_port: [
-        type: :pos_integer,
+        type: {:custom, BB.Ufactory.Options, :bounded_integer, [65_535]},
         default: 30_003,
         doc: "Real-time report socket port (default: 30003)"
       ],
       normal_report_port: [
-        type: :pos_integer,
+        type: {:custom, BB.Ufactory.Options, :bounded_integer, [65_535]},
         default: 30_001,
         doc:
           "Normal report port used to confirm motor disable if the command has no acknowledgement"
@@ -72,19 +82,19 @@ defmodule BB.Ufactory.Controller do
         doc: "xArm model variant"
       ],
       loop_hz: [
-        type: :pos_integer,
+        type: {:custom, BB.Ufactory.Options, :bounded_integer, [1000]},
         default: 100,
         doc: "Control loop frequency in Hz (default: 100)"
       ],
       heartbeat_interval_ms: [
-        type: :pos_integer,
+        type: {:custom, BB.Ufactory.Options, :bounded_integer, [4_294_967_295]},
         default: 1000,
         doc: "Heartbeat interval in milliseconds (default: 1000)"
       ],
       disarm_action: [
         type: {:in, [:stop, :hold]},
         default: :stop,
-        doc: "Action taken when robot is disarmed: :stop clears motion, :hold holds position"
+        doc: "Use :stop to clear motion or :hold to disable the joint motors on disarm."
       ],
       tcp_offset: [
         type: :any,
@@ -156,10 +166,8 @@ defmodule BB.Ufactory.Controller do
         type: :pos_integer,
         default: 3_000,
         doc:
-          "How long the loop may keep skipping ticks on stale feedback (while " <>
-            "armed with motion pending) before the controller stops and reports " <>
-            "to `BB.Safety` — so a dead report link cannot leave the robot " <>
-            "armed and blind indefinitely."
+          "While armed, continuous stale feedback for this long latches BB in :error " <>
+            "and restarts the controller, including during Cartesian motion."
       ],
       auto_clear_errors: [
         type: :boolean,
@@ -169,24 +177,25 @@ defmodule BB.Ufactory.Controller do
             "`:armed` transition. When true, `cmd_clean_error` is sent before " <>
             "enabling motors. Set to false to require manual error clearing."
       ],
+      hardware_fault_action: [
+        type: {:in, [:latch, :report]},
+        default: :latch,
+        doc:
+          "On a new, unsuppressed GET_ERROR fault, report it and latch the active " <>
+            "arm session in BB Safety's :error state. :report only emits the notification. " <>
+            "Transport failure and prolonged feedback loss always latch an active session."
+      ],
       error_report_grace_ms: [
         type: :non_neg_integer,
-        default: 3_000,
+        default: 0,
         doc:
-          "Milliseconds after arming during which polled error codes are tracked " <>
-            "but not forwarded to `BB.Safety.report_error/3`. Prevents the " <>
-            "clean-error → transient-zero → re-detect feedback loop that causes " <>
-            "flapping auto-disarm cycles when a persistent hardware fault returns " <>
-            "immediately after clearing."
+          "After auto-clear, suppress fault notification and latching for this many " <>
+            "milliseconds. The next poll rechecks persistent faults. Zero disables suppression."
       ],
       ignore_error_codes: [
         type: {:list, :non_neg_integer},
         default: [],
-        doc:
-          "Error codes that are logged as warnings but never forwarded to " <>
-            "`BB.Safety.report_error/3`. Useful for persistent conditions " <>
-            "(e.g., `[11]` to suppress a recurring linear-track servo fault) " <>
-            "that would otherwise trigger continuous auto-disarm cycles."
+        doc: "Codes visible in ArmStatus but excluded from fault notification and latching."
       ]
     ]
 
@@ -195,7 +204,6 @@ defmodule BB.Ufactory.Controller do
   require Logger
 
   alias BB.Error.Protocol.Ufactory.CommandFailed
-  alias BB.Error.Protocol.Ufactory.CommandRejected
   alias BB.Error.Protocol.Ufactory.ConnectionError
   alias BB.Error.Protocol.Ufactory.HardwareFault
   alias BB.Loop
@@ -203,10 +211,16 @@ defmodule BB.Ufactory.Controller do
   alias BB.Message.Sensor.JointState
   alias BB.StateMachine.Transition
   alias BB.Ufactory.Accessory
+  alias BB.Ufactory.ArmSession
+  alias BB.Ufactory.CommandSocket
+  alias BB.Ufactory.Disarm
+  alias BB.Ufactory.FeedbackHealth
+  alias BB.Ufactory.HardwareConfig
   alias BB.Ufactory.Message.ArmStatus
   alias BB.Ufactory.Message.CartesianPose
   alias BB.Ufactory.Message.Wrench
   alias BB.Ufactory.Model
+  alias BB.Ufactory.Options
   alias BB.Ufactory.Protocol
   alias BB.Ufactory.Registers
   alias BB.Ufactory.Report
@@ -221,8 +235,6 @@ defmodule BB.Ufactory.Controller do
 
   # ── Safety callback ─────────────────────────────────────────────────────────
 
-  @disarm_response_timeout_ms 500
-  @normal_report_port 30_001
   @response_timeout_ms 500
   @move_cart Registers.move_cart()
 
@@ -232,165 +244,7 @@ defmodule BB.Ufactory.Controller do
   BB Safety even when the controller process is unavailable.
   """
   @impl BB.Controller
-  def disarm(opts) do
-    host = Keyword.fetch!(opts, :host)
-    port = Keyword.get(opts, :port, 502)
-    action = Keyword.get(opts, :disarm_action, :stop)
-
-    case :gen_tcp.connect(
-           String.to_charlist(host),
-           port,
-           [:binary, active: false],
-           @connect_timeout_ms
-         ) do
-      {:ok, socket} ->
-        result =
-          try do
-            send_disarm(socket, action)
-          after
-            :gen_tcp.close(socket)
-          end
-
-        finish_disarm(result, action, host, opts)
-
-      {:error, reason} ->
-        CommandFailed.reply(:disarm, {:connect, reason})
-    end
-  end
-
-  defp finish_disarm({:error, %CommandFailed{reason: reason}}, :hold, host, opts) do
-    case verify_motors_disabled(host, opts) do
-      :ok -> :ok
-      {:error, readback} -> CommandFailed.reply(:disarm, {:hold_unconfirmed, reason, readback})
-    end
-  end
-
-  defp finish_disarm(result, _action, _host, _opts), do: result
-
-  # Some firmware does not acknowledge MOTION_EN. Read the motor-enable bits
-  # from a fresh normal-report connection, independent of the controller.
-  defp verify_motors_disabled(host, opts) do
-    port = Keyword.get(opts, :normal_report_port, @normal_report_port)
-    joints = Model.joint_count(Keyword.get(opts, :model, :xarm6))
-    deadline = System.monotonic_time(:millisecond) + @disarm_response_timeout_ms
-
-    case :gen_tcp.connect(
-           String.to_charlist(host),
-           port,
-           [:binary, active: false],
-           @disarm_response_timeout_ms
-         ) do
-      {:ok, socket} ->
-        try do
-          await_motors_disabled(socket, joints, <<>>, deadline)
-        after
-          :gen_tcp.close(socket)
-        end
-
-      {:error, reason} ->
-        {:error, {:report_connect, reason}}
-    end
-  end
-
-  defp await_motors_disabled(socket, joints, buffer, deadline) do
-    case Report.parse_report(buffer, :normal) do
-      {:ok, %{mtable: enabled}, rest} ->
-        if Enum.all?(Enum.take(enabled, joints), &(&1 == 0)) do
-          :ok
-        else
-          await_motors_disabled(socket, joints, rest, deadline)
-        end
-
-      {:ok, _report, rest} ->
-        await_motors_disabled(socket, joints, rest, deadline)
-
-      {:more} ->
-        with {:ok, data} <- receive_before(socket, deadline) do
-          await_motors_disabled(socket, joints, buffer <> data, deadline)
-        end
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp send_disarm(socket, action) do
-    frame =
-      case action do
-        :stop -> Protocol.cmd_stop(0)
-        :hold -> Protocol.cmd_enable(0, false)
-      end
-
-    with :ok <- :gen_tcp.send(socket, frame),
-         :ok <- confirm_disarm(socket, frame, action) do
-      :ok
-    else
-      {:error, reason} -> CommandFailed.reply(:disarm, reason)
-    end
-  end
-
-  defp confirm_disarm(socket, <<transaction::16, _::32, register, _::binary>>, action) do
-    deadline = System.monotonic_time(:millisecond) + @disarm_response_timeout_ms
-
-    case {action, receive_response(socket, transaction, register, <<>>, deadline)} do
-      {_, {:ok, status, _}} when (status &&& 0x48) == 0 ->
-        :ok
-
-      {:stop, response} ->
-        confirm_stopped(socket, response)
-
-      {:hold, {:ok, status, _}} ->
-        {:error, CommandRejected.exception(register: register, status_byte: status)}
-
-      {:hold, {:error, reason}} ->
-        {:error, reason}
-    end
-  end
-
-  # A stopped controller can still report an existing arm error. In that case,
-  # and when no stop acknowledgement arrived, verify the stopped state itself.
-  defp confirm_stopped(socket, stop_response) do
-    deadline = System.monotonic_time(:millisecond) + @disarm_response_timeout_ms
-
-    register = Registers.get_state()
-
-    with :ok <- :gen_tcp.send(socket, Protocol.build_frame(1, register, <<>>)),
-         {:ok, status, <<4>>} when (status &&& 0x08) == 0 <-
-           receive_response(socket, 1, register, <<>>, deadline) do
-      :ok
-    else
-      readback -> {:error, {:stop_unconfirmed, stop_response, readback}}
-    end
-  end
-
-  defp receive_response(socket, transaction, register, buffer, deadline) do
-    case Protocol.parse_response(buffer) do
-      {:ok, {^register, status, params}, _rest}
-      when binary_part(buffer, 0, 2) == <<transaction::16>> ->
-        {:ok, status, params}
-
-      {:ok, _, rest} ->
-        receive_response(socket, transaction, register, rest, deadline)
-
-      {:more} ->
-        with {:ok, data} <- receive_before(socket, deadline) do
-          receive_response(socket, transaction, register, buffer <> data, deadline)
-        end
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  defp receive_before(socket, deadline) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    if remaining <= 0 do
-      {:error, :timeout}
-    else
-      :gen_tcp.recv(socket, 0, remaining)
-    end
-  end
+  def disarm(opts), do: Disarm.run(opts)
 
   # ── init/1 ──────────────────────────────────────────────────────────────────
 
@@ -411,6 +265,7 @@ defmodule BB.Ufactory.Controller do
     # Subscribe before reconnecting. An arm transition can arrive while a
     # replacement controller is opening its sockets and verifying configuration.
     BB.subscribe(bb.robot, [:state_machine])
+    blocked_epoch = ArmSession.fence_restart(bb, host, port)
 
     charlist_host = String.to_charlist(host)
     tcp_opts = [:binary, active: false, packet: :raw, send_timeout: 500, send_timeout_close: true]
@@ -422,35 +277,27 @@ defmodule BB.Ufactory.Controller do
          {:ok, report_socket} <-
            ReportStream.connect(charlist_host, report_port, @connect_timeout_ms) do
       ets = create_ets(bb.robot, controller_name, model_config.joints)
+      :ets.insert(ets, {:endpoint, {host, port}})
 
-      BB.Safety.register(__MODULE__,
-        robot: bb.robot,
-        path: bb.path,
-        opts: [
-          host: host,
-          port: port,
-          disarm_action: disarm_action,
-          model: model,
-          normal_report_port: Keyword.get(opts, :normal_report_port, @normal_report_port)
-        ]
-      )
+      register_safety(bb, opts)
 
       # BB.Loop schedules against absolute monotonic deadlines, so the
       # control loop holds its configured rate rather than drifting by each
       # tick's processing time, and overruns surface as [:bb, :loop, :tick]
       # :skipped telemetry instead of a silent backlog of stale ticks.
-      loop = bb |> Loop.new(clock: {:rate, loop_hz}) |> Loop.arm()
-
-      Process.send_after(self(), :heartbeat, heartbeat_interval_ms)
+      loop = start_loop(bb, loop_hz)
 
       state = %{
         bb: bb,
+        options: Map.new(opts),
         host: host,
         port: port,
         report_port: report_port,
         model_config: model_config,
         controller_name: controller_name,
         loop: loop,
+        loop_hz: loop_hz,
+        heartbeat_ref: schedule_heartbeat(heartbeat_interval_ms),
         heartbeat_interval_ms: heartbeat_interval_ms,
         disarm_action: disarm_action,
         cmd_socket: cmd_socket,
@@ -467,17 +314,22 @@ defmodule BB.Ufactory.Controller do
         report_reconnect_pending: false,
         move_skip_logged: false,
         last_report_at: nil,
+        last_wrench_at: nil,
+        last_sample_ns: nil,
         feedback_stale_since: nil,
         feedback_stale_logged: false,
         report_stale_ms: Keyword.get(opts, :report_stale_ms, 250),
         feedback_loss_fatal_ms: Keyword.get(opts, :feedback_loss_fatal_ms, 3_000),
         arm_frames: Accessory.registrations(bb.robot, controller_name),
         arm_epoch: nil,
+        pending_arm: nil,
+        blocked_epoch: blocked_epoch,
+        hardware_fault_action: Keyword.get(opts, :hardware_fault_action, :latch),
         auto_clear_errors: Keyword.get(opts, :auto_clear_errors, true),
-        error_report_grace_ms: Keyword.get(opts, :error_report_grace_ms, 3_000),
+        error_report_grace_ms: Keyword.get(opts, :error_report_grace_ms, 0),
         error_report_grace_until: nil,
         ignore_error_codes: Keyword.get(opts, :ignore_error_codes, []),
-        # Hardware config opts — read once during apply_hardware_config/1
+        # Hardware config opts — read once during HardwareConfig.configure/1
         tcp_offset: Keyword.get(opts, :tcp_offset),
         tcp_load: Keyword.get(opts, :tcp_load),
         reduced_mode: Keyword.get(opts, :reduced_mode, false),
@@ -488,8 +340,11 @@ defmodule BB.Ufactory.Controller do
         fence_on: Keyword.get(opts, :fence_on, false)
       }
 
-      with {:ok, state} <- apply_hardware_config(state),
+      with {:ok, state} <- HardwareConfig.configure(state),
            :ok <- :inet.setopts(cmd_socket, active: true) do
+        # A lost BB safety controller cannot run its own callbacks. Let
+        # supervisor shutdown reach terminate/2 on the surviving driver.
+        Process.flag(:trap_exit, true)
         {:ok, state}
       else
         {:error, reason} ->
@@ -501,6 +356,63 @@ defmodule BB.Ufactory.Controller do
         error = ConnectionError.exception(host: host, port: port, reason: reason)
         Logger.error("[BB.Ufactory.Controller] #{Exception.message(error)}")
         {:stop, error}
+    end
+  end
+
+  @mutable_options [
+    :loop_hz,
+    :heartbeat_interval_ms,
+    :report_stale_ms,
+    :feedback_loss_fatal_ms,
+    :auto_clear_errors,
+    :error_report_grace_ms,
+    :ignore_error_codes,
+    :hardware_fault_action,
+    :disarm_action
+  ]
+
+  @impl BB.Controller
+  def handle_options(opts, state) do
+    with {:ok, next} <- Options.change(opts, state, @mutable_options) do
+      if next.disarm_action != state.disarm_action, do: register_safety(state.bb, opts)
+
+      next =
+        if next.loop_hz != state.loop_hz do
+          Loop.cancel(state.loop)
+          %{next | loop: start_loop(state.bb, next.loop_hz)}
+        else
+          next
+        end
+
+      if next.report_stale_ms != state.report_stale_ms and is_integer(state.last_report_at) and
+           not is_nil(state.report_socket) do
+        :ets.insert(state.ets, {:feedback_until, state.last_report_at + next.report_stale_ms})
+      end
+
+      {:ok, update_heartbeat(next, state)}
+    end
+  end
+
+  defp register_safety(bb, opts) do
+    BB.Safety.register(__MODULE__,
+      robot: bb.robot,
+      path: bb.path,
+      opts: Keyword.take(opts, [:host, :port, :model, :disarm_action, :normal_report_port])
+    )
+  end
+
+  defp start_loop(bb, hz),
+    do: bb |> Loop.new(clock: {:rate, hz}, label: :joint_control) |> Loop.arm()
+
+  defp schedule_heartbeat(ms), do: :erlang.start_timer(ms, self(), :heartbeat)
+
+  defp update_heartbeat(next, state) do
+    # An outstanding GET_ERROR schedules the next heartbeat when it finishes.
+    if state.heartbeat_ref && next.heartbeat_interval_ms != state.heartbeat_interval_ms do
+      :erlang.cancel_timer(state.heartbeat_ref)
+      %{next | heartbeat_ref: schedule_heartbeat(next.heartbeat_interval_ms)}
+    else
+      next
     end
   end
 
@@ -592,6 +504,7 @@ defmodule BB.Ufactory.Controller do
            | report_socket: socket,
              buffer: <<>>,
              last_report_at: nil,
+             last_wrench_at: nil,
              reconnect_attempts: 0,
              report_reconnect_pending: false
          }}
@@ -617,9 +530,23 @@ defmodule BB.Ufactory.Controller do
 
   # ── Heartbeat ─────────────────────────────────────────────────────────────────
 
+  def handle_info({:timeout, timer, :heartbeat}, %{heartbeat_ref: timer} = state),
+    do: handle_info(:heartbeat, %{state | heartbeat_ref: nil})
+
+  def handle_info({:timeout, _, :heartbeat}, state), do: {:noreply, state}
+
   def handle_info(:heartbeat, state) do
+    if state.heartbeat_ref, do: :erlang.cancel_timer(state.heartbeat_ref)
+    state = %{state | heartbeat_ref: nil}
+
     with {:ok, state} <- send_command(Protocol.heartbeat(), state),
-         {:ok, state} <- request(Protocol.cmd_get_error(0), :poll, @response_timeout_ms, state) do
+         {:ok, state} <-
+           request(
+             Protocol.cmd_get_error(0),
+             {:poll, state.arm_epoch},
+             @response_timeout_ms,
+             state
+           ) do
       {:noreply, state}
     else
       {:fatal, reason, state} -> cmd_socket_fatal(reason, state)
@@ -629,37 +556,61 @@ defmodule BB.Ufactory.Controller do
   # ── State machine subscription ─────────────────────────────────────────────────
 
   def handle_info(
-        {:bb, [:state_machine], %Message{payload: %Transition{to: :armed}}},
+        {:bb, [:state_machine], %Message{payload: %Transition{from: :disarmed, to: :armed}}},
         state
       ) do
     case BB.Safety.epoch(state.bb.robot) do
-      {:ok, epoch} when epoch == state.arm_epoch ->
+      {:ok, epoch} when epoch == state.arm_epoch or epoch == state.blocked_epoch ->
         {:noreply, state}
 
       {:ok, epoch} ->
-        case arm_init_sequence(state, epoch) do
-          {:ok, state} -> {:noreply, %{state | arm_epoch: epoch}}
-          {:inactive, state} -> {:noreply, %{state | arm_epoch: nil}}
-          {:fatal, reason, state} -> cmd_socket_fatal(reason, state)
-        end
+        # A transition carries no epoch. If two arm events are already
+        # queued, the first can observe the second's epoch. Defer setup
+        # past queued disarms, which invalidate this token. Recheck the
+        # epoch before every hardware write in arm_init_sequence/2.
+        token = make_ref()
+        send(self(), {:activate_arm, token, epoch})
+        {:noreply, %{state | pending_arm: token}}
 
       :error ->
-        {:noreply, %{state | arm_epoch: nil}}
+        {:noreply, ArmSession.close(state)}
     end
   end
 
-  def handle_info({:bb, [:state_machine], %Message{payload: %Transition{}}}, state) do
-    frame =
-      case state.disarm_action do
-        :stop -> Protocol.cmd_stop(state.txn_id)
-        :hold -> Protocol.cmd_enable(state.txn_id, false)
-      end
+  def handle_info({:activate_arm, token, epoch}, %{pending_arm: token} = state)
+      when is_reference(token) do
+    case arm_init_sequence(%{state | pending_arm: nil}, epoch) do
+      {:ok, state} -> {:noreply, ArmSession.ready(state, epoch)}
+      {:inactive, state} -> {:noreply, ArmSession.close(state)}
+      {:fatal, reason, state} -> cmd_socket_fatal(reason, %{state | arm_epoch: epoch})
+    end
+  end
 
-    case send_command(frame, %{state | arm_epoch: nil}) do
+  def handle_info({:activate_arm, _, _}, state), do: {:noreply, state}
+
+  # Safety and Robot.Runtime share this topic. Only the safety edges
+  # revoke an arm epoch. In particular a custom pre-disarm command may
+  # still need to move the arm before starting the hardware disarm.
+  def handle_info(
+        {:bb, [:state_machine], %Message{payload: %Transition{from: from, to: to}}},
+        state
+      )
+      when from in [:armed, :disarming] and to in [:disarming, :disarmed, :error] do
+    case send_command(Disarm.frame(state.disarm_action), ArmSession.close(state)) do
       {:ok, state} -> {:noreply, state}
       {:fatal, reason, state} -> cmd_socket_fatal(reason, state)
     end
   end
+
+  def handle_info({:bb, [:state_machine], %Message{payload: %Transition{}}}, state),
+    do: {:noreply, state}
+
+  # Keep the linked report reader's original failure semantics even
+  # though we now trap exits for supervisor shutdown.
+  def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, state}
+
+  def handle_info({:EXIT, _pid, reason}, state),
+    do: {:stop, {:linked_process_exit, reason}, ArmSession.fault(state)}
 
   # Catch-all: `use BB.Controller` only injects a default handle_info when the
   # module defines none, so without this clause any unexpected message shape
@@ -679,17 +630,33 @@ defmodule BB.Ufactory.Controller do
 
   @impl BB.Controller
   def handle_call({:send_motion, epoch, frame}, _from, state) do
-    if current_arm_epoch?(state, epoch) do
-      case send_command(frame, state) do
-        {:ok, state} ->
-          retire_joint_targets(frame, state)
-          {:reply, :ok, state}
+    cond do
+      not current_arm_epoch?(state, epoch) ->
+        {:reply, CommandFailed.reply(:motion, :inactive_arm_epoch), state}
 
-        {:fatal, reason, state} ->
-          {:stop, fatal_stop_reason(reason, state), {:error, reason}, state}
-      end
+      match?(<<_::48, @move_cart, _::binary>>, frame) and feedback_stale?(state) ->
+        {:reply, CommandFailed.reply(:cartesian_move, :stale_feedback), state}
+
+      true ->
+        case send_command(frame, state) do
+          {:ok, state} ->
+            retire_joint_targets(frame, state)
+            {:reply, :ok, state}
+
+          {:fatal, reason, state} ->
+            {:stop, fatal_stop_reason(reason, state), {:error, reason}, state}
+        end
+    end
+  end
+
+  # GenServer.call timeout does not cancel a message in the mailbox. A
+  # stalled controller may resume after an independent disable or re-arm.
+  def handle_call({:disarm_request, deadline, request}, from, state) do
+    if System.monotonic_time(:millisecond) < deadline and
+         BB.Safety.epoch(state.bb.robot) == :error do
+      handle_call(request, from, state)
     else
-      {:reply, CommandFailed.reply(:motion, :inactive_arm_epoch), state}
+      {:reply, {:error, :expired_disarm_request}, state}
     end
   end
 
@@ -747,6 +714,10 @@ defmodule BB.Ufactory.Controller do
 
   # ── handle_call: ETS table reference for actuators ──────────────────────────
 
+  def handle_call(:feedback_health, _from, state) do
+    {:reply, {:ok, FeedbackHealth.snapshot(state)}, state}
+  end
+
   def handle_call(:get_ets, _from, state) do
     {:reply, state.ets, state}
   end
@@ -785,8 +756,10 @@ defmodule BB.Ufactory.Controller do
   # ── terminate ─────────────────────────────────────────────────────────────────
 
   @impl BB.Controller
-  def terminate(_reason, state) do
+  def terminate(reason, state) do
+    if reason == :shutdown and is_integer(state.arm_epoch), do: stop_before_close(state)
     if state[:loop], do: Loop.cancel(state.loop)
+    if state[:heartbeat_ref], do: :erlang.cancel_timer(state.heartbeat_ref)
     if state.cmd_socket, do: :gen_tcp.close(state.cmd_socket)
     if state.report_socket, do: :gen_tcp.close(state.report_socket)
     :ok
@@ -794,144 +767,35 @@ defmodule BB.Ufactory.Controller do
 
   # ── Private helpers ───────────────────────────────────────────────────────────
 
-  # ── Hardware configuration ────────────────────────────────────────────────────
-  #
-  # Sends persistent arm configuration commands immediately after TCP connections
-  # are established. Each helper is a no-op when the corresponding opt is nil/false.
-  # Failures are logged as warnings — a misconfigured offset or load is non-fatal,
-  # and the operator should be alerted rather than preventing the controller from
-  # starting.
-
-  defp apply_hardware_config(state) do
-    state =
-      state
-      |> maybe_send_tcp_offset()
-      |> maybe_send_tcp_load()
-      |> maybe_send_reduced_tcp_speed()
-      |> maybe_send_reduced_joint_speed()
-      |> maybe_send_reduced_joint_ranges()
-
-    with {:ok, state} <- configure_fence(state) do
-      {:ok, maybe_send_reduced_mode(state)}
-    end
-  end
-
-  defp maybe_send_tcp_offset(%{tcp_offset: {x, y, z, roll, pitch, yaw}} = state) do
-    frame = Protocol.cmd_set_tcp_offset(state.txn_id, x, y, z, roll, pitch, yaw)
-    log_config_send("tcp_offset", :gen_tcp.send(state.cmd_socket, frame), state)
-    %{state | txn_id: next_txn(state.txn_id)}
-  end
-
-  defp maybe_send_tcp_offset(state), do: state
-
-  defp maybe_send_tcp_load(%{tcp_load: {mass, cx, cy, cz}} = state) do
-    frame = Protocol.cmd_set_tcp_load(state.txn_id, mass, cx, cy, cz)
-    log_config_send("tcp_load", :gen_tcp.send(state.cmd_socket, frame), state)
-    %{state | txn_id: next_txn(state.txn_id)}
-  end
-
-  defp maybe_send_tcp_load(state), do: state
-
-  defp maybe_send_reduced_tcp_speed(%{reduced_tcp_speed: speed} = state) when not is_nil(speed) do
-    frame = Protocol.cmd_set_reduced_tcp_speed(state.txn_id, speed * 1.0)
-    log_config_send("reduced_tcp_speed", :gen_tcp.send(state.cmd_socket, frame), state)
-    %{state | txn_id: next_txn(state.txn_id)}
-  end
-
-  defp maybe_send_reduced_tcp_speed(state), do: state
-
-  defp maybe_send_reduced_joint_speed(%{reduced_joint_speed: speed} = state)
-       when not is_nil(speed) do
-    frame = Protocol.cmd_set_reduced_joint_speed(state.txn_id, speed * 1.0)
-    log_config_send("reduced_joint_speed", :gen_tcp.send(state.cmd_socket, frame), state)
-    %{state | txn_id: next_txn(state.txn_id)}
-  end
-
-  defp maybe_send_reduced_joint_speed(state), do: state
-
-  defp maybe_send_reduced_joint_ranges(%{reduced_joint_ranges: ranges} = state)
-       when is_list(ranges) and length(ranges) == 7 do
-    frame = Protocol.cmd_set_reduced_joint_ranges(state.txn_id, ranges)
-    log_config_send("reduced_joint_ranges", :gen_tcp.send(state.cmd_socket, frame), state)
-    %{state | txn_id: next_txn(state.txn_id)}
-  end
-
-  defp maybe_send_reduced_joint_ranges(state), do: state
-
-  defp configure_fence(%{tcp_boundary: nil, fence_on: false} = state), do: {:ok, state}
-
-  defp configure_fence(%{tcp_boundary: {xmin, xmax, ymin, ymax, zmin, zmax}} = state)
-       when xmin <= xmax and ymin <= ymax and zmin <= zmax do
-    limits = [xmax, xmin, ymax, ymin, zmax, zmin]
-
-    if Enum.all?(limits, &(is_integer(&1) and &1 in -32_768..32_767)) do
-      frame = Protocol.cmd_set_tcp_boundary(state.txn_id, xmin, xmax, ymin, ymax, zmin, zmax)
-      expected = for limit <- limits, into: <<>>, do: <<limit::signed-16>>
-
-      with {:ok, _, state} <- config_exchange(frame, state),
-           {:ok, response, state} <-
-             config_exchange(
-               Protocol.build_frame(state.txn_id, Registers.get_reduced_state(), <<>>),
-               state
-             ),
-           <<_mode, ^expected::binary-size(12), _::binary>> <- response do
-        enable_fence(state)
-      else
-        {:error, reason} -> {:error, reason}
-        _ -> CommandFailed.reply(:tcp_boundary, :readback_mismatch)
-      end
-    else
-      CommandFailed.reply(:tcp_boundary, :invalid_limits)
-    end
-  end
-
-  defp configure_fence(_), do: CommandFailed.reply(:tcp_boundary, :invalid_limits)
-
-  defp enable_fence(%{fence_on: false} = state), do: {:ok, state}
-
-  defp enable_fence(state) do
-    with {:ok, _, state} <- config_exchange(Protocol.cmd_set_fence_on(state.txn_id, true), state),
-         do: {:ok, state}
-  end
-
-  # During init the command socket is still passive, so verification completes
-  # before any runtime caller can submit a command.
-  defp config_exchange(<<id::16, _::32, register, _::binary>> = frame, state) do
-    deadline = System.monotonic_time(:millisecond) + @response_timeout_ms
-
-    with :ok <- :gen_tcp.send(state.cmd_socket, frame),
-         {:ok, status, params} <- receive_response(state.cmd_socket, id, register, <<>>, deadline) do
-      if (status &&& 0x48) == 0 do
-        {:ok, params, %{state | txn_id: next_txn(id)}}
-      else
-        {:error, CommandRejected.exception(register: register, status_byte: status)}
-      end
-    else
-      {:error, reason} -> CommandFailed.reply(:fence_configuration, reason)
-    end
-  end
-
-  defp maybe_send_reduced_mode(%{reduced_mode: true} = state) do
-    frame = Protocol.cmd_set_reduced_mode(state.txn_id, true)
-    log_config_send("reduced_mode", :gen_tcp.send(state.cmd_socket, frame), state)
-    %{state | txn_id: next_txn(state.txn_id)}
-  end
-
-  defp maybe_send_reduced_mode(state), do: state
-
-  defp log_config_send(_key, :ok, _state), do: :ok
-
-  defp log_config_send(key, {:error, reason}, state) do
-    Logger.warning(
-      "[BB.Ufactory.Controller] #{key} config send failed for #{state.controller_name}: #{inspect(reason)}"
+  # A :kill of BB.Safety.Controller skips every registered disarm. BB
+  # then shuts down the hardware and starts a disarmed replacement. If
+  # the previous driver is still locally armed, make a final best-effort
+  # write on its live socket. This cannot certify that the hardware stopped.
+  defp stop_before_close(state) do
+    Logger.critical(
+      "Shutting down #{inspect(state.bb.robot)} with an active xArm session. " <>
+        "Attempting an unconfirmed stop. Verify the arm and accessories."
     )
+
+    frames = [
+      Disarm.frame(state.disarm_action),
+      if(state.arm_frames[:gripper], do: Protocol.cmd_gripper_enable(0, false)),
+      if(state.arm_frames[:linear_track], do: Protocol.cmd_linear_track_enable(0, false)),
+      if(state.arm_frames[:force_torque], do: Protocol.cmd_ft_sensor_enable(0, false))
+    ]
+
+    frames
+    |> Enum.reject(&is_nil/1)
+    |> Enum.reduce_while(state, fn frame, acc ->
+      case send_command(frame, acc) do
+        {:ok, next} -> {:cont, next}
+        {:fatal, _, _} -> {:halt, acc}
+      end
+    end)
   end
 
-  # The robot module and controller name come from the robot definition, so
-  # this creates one name per configured controller and reuses it on restart.
-  # sobelow_skip ["DOS.ModuleConcat"]
   defp create_ets(robot, controller_name, joint_count) do
-    table_name = Module.concat([robot, "Controller", controller_name])
+    table_name = ArmSession.table_name(robot, controller_name)
 
     # Always hand out the NAME, not a tid: actuators cache this handle, and
     # name-based access survives a controller crash-restart (the restarted
@@ -950,6 +814,7 @@ defmodule BB.Ufactory.Controller do
 
     # Arm-level row
     :ets.insert(ets, {:arm, 0, 0, nil})
+    :ets.insert(ets, {:arm_epoch, nil})
 
     ets
   end
@@ -967,11 +832,14 @@ defmodule BB.Ufactory.Controller do
     pending? = Enum.any?(rows, fn {_position, target, _speed} -> target != nil end)
 
     cond do
-      not (pending? and length(rows) == joint_count and current_arm_epoch?(state, epoch)) ->
+      not current_arm_epoch?(state, epoch) ->
         {:ok, %{state | feedback_stale_since: nil}}
 
       feedback_stale?(state) ->
         handle_stale_feedback(state)
+
+      not pending? or length(rows) != joint_count ->
+        {:ok, %{state | feedback_stale_since: nil, feedback_stale_logged: false}}
 
       true ->
         state = %{state | feedback_stale_since: nil, feedback_stale_logged: false}
@@ -990,10 +858,7 @@ defmodule BB.Ufactory.Controller do
     if Enum.any?(positions, &is_nil/1) do
       {:ok, log_move_skip_once(state)}
     else
-      speed = batch_speed(rows, state.model_config.max_speed_rads)
-      # Acceleration scales with the commanded speed (rad/s²); the arm's own
-      # motion planner will further clamp this per its firmware configuration.
-      accel = speed * 10.0
+      {speed, accel} = batch_rates(rows, state)
 
       frame = Protocol.cmd_move_joints(state.txn_id, positions, speed, accel)
 
@@ -1005,17 +870,21 @@ defmodule BB.Ufactory.Controller do
     end
   end
 
-  # cmd_move_joints takes a single speed for the whole batch, so honor the
-  # SLOWEST pending velocity hint (a faster joint can only be as slow as
-  # asked, never faster than allowed). Hints are clamped into (0, max_speed].
-  defp batch_speed(rows, max_speed) do
-    rows
-    |> Enum.map(fn {_position, _target, speed} -> speed end)
-    |> Enum.filter(&is_number/1)
-    |> case do
-      [] -> max_speed
-      hints -> hints |> Enum.min() |> max(0.01) |> min(max_speed)
-    end
+  # The wire carries a single speed and acceleration for every moved
+  # joint. Intersect all active topology caps, including a one-sided cap
+  # below the firmware speed hint floor.
+  defp batch_rates(rows, state) do
+    max_speed = state.model_config.max_speed_rads
+
+    limits =
+      for {{_, target, hint}, i} <- Enum.with_index(rows, 1), target != nil do
+        {speed, accel} = :ets.lookup_element(state.ets, {:rate_limits, i}, 2, {max_speed, nil})
+        {min(speed, max(hint || max_speed, 0.01)), accel}
+      end
+
+    speed = Enum.reduce(limits, max_speed, fn {speed, _}, cap -> min(speed, cap) end)
+    accel = Enum.reduce(limits, speed * 10.0, fn {_, accel}, cap -> min(accel || cap, cap) end)
+    {speed, accel}
   end
 
   # Reports are pushed at ~100 Hz, so feedback is stale when the report socket
@@ -1051,9 +920,8 @@ defmodule BB.Ufactory.Controller do
   end
 
   # A dead report link must not leave the robot armed and blind indefinitely:
-  # after feedback_loss_fatal_ms of continuous staleness with motion pending,
-  # stop the controller so bb's supervision and safety escalation take over —
-  # the same recovery path as a dead command socket.
+  # after feedback_loss_fatal_ms of continuous staleness while armed,
+  # latch the session before handing reconnection to supervision.
   defp feedback_loss_fatal(state) do
     error =
       ConnectionError.exception(
@@ -1064,11 +932,11 @@ defmodule BB.Ufactory.Controller do
 
     Logger.error(
       "[BB.Ufactory.Controller] No report feedback for #{state.feedback_loss_fatal_ms} ms " <>
-        "with motion pending for #{state.controller_name} — stopping controller"
+        "while armed for #{state.controller_name} — stopping controller"
     )
 
     BB.Safety.report_error(state.bb.robot, state.bb.path, error)
-    {:stop, error, state}
+    {:stop, error, ArmSession.fault(state)}
   end
 
   defp log_move_skip_once(%{move_skip_logged: true} = state), do: state
@@ -1110,6 +978,8 @@ defmodule BB.Ufactory.Controller do
   # start parallel timer chains, so scheduling is guarded by a pending flag
   # that only the :reconnect_report handler clears.
   defp schedule_report_reconnect(state) do
+    :ets.insert(state.ets, {:feedback_until, nil})
+
     if state.report_reconnect_pending do
       state
     else
@@ -1118,9 +988,14 @@ defmodule BB.Ufactory.Controller do
     end
   end
 
-  defp update_from_report(report, state, timestamps) do
-    last_report_at = System.convert_time_unit(elem(timestamps, 0), :nanosecond, :millisecond)
-    state = %{state | last_report_at: last_report_at}
+  defp update_from_report(report, state, {received_ns, wall_time}) do
+    # BB history keys each joint by monotonic nanoseconds. Break ties in
+    # wire order, but keep wall time and the freshness gate tied to the
+    # reader's actual receive time. These are not device sampling times.
+    sample_ns = max(received_ns, (state.last_sample_ns || received_ns - 1) + 1)
+    timestamps = {sample_ns, wall_time}
+    last_report_at = System.convert_time_unit(received_ns, :nanosecond, :millisecond)
+    state = %{state | last_report_at: last_report_at, last_sample_ns: sample_ns}
     joint_count = state.model_config.joints
     angles = Enum.take(report.angles, joint_count)
     torques = Enum.take(report.torques, joint_count)
@@ -1138,6 +1013,8 @@ defmodule BB.Ufactory.Controller do
       :ets.update_element(state.ets, idx, [{2, angle}, {3, torque}]) ||
         :ets.insert(state.ets, {idx, angle, torque, nil, nil, nil})
     end)
+
+    :ets.insert(state.ets, {:feedback_until, last_report_at + state.report_stale_ms})
 
     # Update arm-level row
     [x, y, z, roll, pitch, yaw] = report.pose
@@ -1168,16 +1045,18 @@ defmodule BB.Ufactory.Controller do
       yaw: yaw
     )
 
-    maybe_publish_wrench(report, state, timestamps)
+    state = maybe_publish_wrench(report, state, timestamps)
 
     state = maybe_report_error(report, state)
     maybe_publish_arm_status(report, state, timestamps)
   end
 
   defp publish_report_message(state, {monotonic_time, wall_time}, suffix, payload, fields) do
-    case Message.new(payload, state.controller_name, fields) do
+    case Message.new(payload, state.controller_name, fields,
+           monotonic_time: monotonic_time,
+           wall_time: wall_time
+         ) do
       {:ok, message} ->
-        message = %{message | monotonic_time: monotonic_time, wall_time: wall_time}
         BB.publish(state.bb.robot, [:sensor, state.controller_name | suffix], message)
 
       {:error, reason} ->
@@ -1200,9 +1079,11 @@ defmodule BB.Ufactory.Controller do
       ty: ty,
       tz: tz
     )
+
+    Map.put(state, :last_wrench_at, state.last_report_at)
   end
 
-  defp maybe_publish_wrench(_report, _state, _timestamps), do: :ok
+  defp maybe_publish_wrench(_report, state, _timestamps), do: state
 
   # Publishes ArmStatus when state, mode, error_code, or warn_code changes.
   # The real-time report supplies state and mode; GET_ERROR supplies both codes.
@@ -1228,9 +1109,10 @@ defmodule BB.Ufactory.Controller do
     end
   end
 
-  defp finish_request(:poll, result, state) do
-    Process.send_after(self(), :heartbeat, state.heartbeat_interval_ms)
-    update_polled_status(result, state)
+  defp finish_request({:poll, epoch}, result, state) do
+    state = %{state | heartbeat_ref: schedule_heartbeat(state.heartbeat_interval_ms)}
+    # A reply from before the last arm/clear cannot fault the new session.
+    if epoch == state.arm_epoch, do: update_polled_status(result, state), else: state
   end
 
   defp finish_request(from, result, state) do
@@ -1287,7 +1169,8 @@ defmodule BB.Ufactory.Controller do
           )
 
         BB.Safety.report_error(state.bb.robot, state.bb.path, error)
-        %{state | last_error_code: error_code}
+        state = %{state | last_error_code: error_code}
+        if state.hardware_fault_action == :latch, do: ArmSession.fault(state), else: state
     end
   end
 
@@ -1308,7 +1191,10 @@ defmodule BB.Ufactory.Controller do
          {:ok, state} <- send_arm_frame(Protocol.cmd_enable(state.txn_id, true), state, epoch),
          {:ok, state} <- send_arm_frame(Protocol.cmd_set_mode(state.txn_id, 0), state, epoch),
          {:ok, state} <- send_arm_frame(Protocol.cmd_set_state(state.txn_id, 0), state, epoch) do
+      # Re-read the live registry on every arm to include disarmed speed
+      # changes even when the controller itself did not restart.
       state.arm_frames
+      |> Keyword.merge(Accessory.registrations(state.bb.robot, state.controller_name))
       |> Enum.flat_map(fn {_label, frames} -> frames end)
       |> send_arm_frames(state, epoch)
     end
@@ -1331,7 +1217,7 @@ defmodule BB.Ufactory.Controller do
     id = state.txn_id
 
     case :gen_tcp.send(state.cmd_socket, <<id::16, body::binary>>) do
-      :ok -> {:ok, %{state | txn_id: available_txn(next_txn(id), state.pending)}}
+      :ok -> {:ok, %{state | txn_id: available_txn(CommandSocket.next_txn(id), state.pending)}}
       {:error, reason} -> {:fatal, reason, state}
     end
   end
@@ -1354,7 +1240,7 @@ defmodule BB.Ufactory.Controller do
   end
 
   defp available_txn(id, pending) when is_map_key(pending, id),
-    do: available_txn(next_txn(id), pending)
+    do: available_txn(CommandSocket.next_txn(id), pending)
 
   defp available_txn(id, _pending), do: id
 
@@ -1407,10 +1293,10 @@ defmodule BB.Ufactory.Controller do
     end
   end
 
-  # Logs, reports the failure to BB.Safety (triggering disarm escalation), and
+  # Report the failure, explicitly fence the hardware session, and
   # returns the exception to use as the GenServer stop reason.
   defp fatal_stop_reason(reason, state) do
-    for {_id, %{receiver: from}} <- state.pending, from != :poll do
+    for {_id, %{receiver: from}} <- state.pending, not match?({:poll, _}, from) do
       GenServer.reply(from, {:error, reason})
     end
 
@@ -1422,12 +1308,11 @@ defmodule BB.Ufactory.Controller do
     )
 
     BB.Safety.report_error(state.bb.robot, state.bb.path, error)
+    ArmSession.fault(state)
     error
   end
 
   defp cmd_socket_fatal(reason, state) do
     {:stop, fatal_stop_reason(reason, state), state}
   end
-
-  defp next_txn(txn_id), do: rem(txn_id + 1, 65_536)
 end

@@ -68,7 +68,7 @@ defmodule MyApp.PickPlaceSimulatorTest do
 
   test "all poses in my pick sequence are reachable" do
     {:ok, cmd} = connect_command()
-    prepare_arm(cmd)
+    :ok = prepare_arm(cmd)
 
     for pose <- MyApp.PickSequence.poses() do
       assert {:ok, true} = reachable?(cmd, pose),
@@ -97,6 +97,7 @@ defmodule MyApp.RobotSimulatorTest do
   test "arms and executes the home motion" do
     BB.subscribe(MyApp.Robot, [:sensor, :xarm])
     assert :ok = BB.Safety.arm(MyApp.Robot)
+    assert :ok = BB.Ufactory.await_ready(MyApp.Robot)
 
     MyApp.Actions.home()
 

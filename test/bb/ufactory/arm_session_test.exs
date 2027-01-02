@@ -5,14 +5,19 @@
 defmodule BB.Ufactory.ArmSessionTest do
   use ExUnit.Case, async: false
 
+  import BB.Ufactory.Loopback
+
   alias BB.Error.Protocol.Ufactory.CommandFailed
   alias BB.Message
-  alias BB.Message.Sensor.JointState
   alias BB.Ufactory.Message.Command.CartesianMove
   alias BB.Ufactory.Protocol
 
+  @moduletag capture_log: true
+
   test "re-arming does not replay cached, legacy, or controller-queued motion" do
-    {listener, report, cmd, robot} = start_loopback_robot()
+    %{listener: listener, report: report, cmd: cmd, robot: robot} =
+      peer = start_robot(__MODULE__.Robot)
+
     arm(robot, cmd)
     {:ok, epoch} = BB.Safety.epoch(robot)
     publish_report(robot, report)
@@ -67,16 +72,25 @@ defmodule BB.Ufactory.ArmSessionTest do
     assert :ok = BB.Actuator.set_position(robot, :j1_motor, 0.5)
     assert {0x17, <<0.5::float-little-32, _::binary>>} = await_frame(cmd, [0x17])
 
-    :gen_tcp.close(listener)
+    disconnect =
+      Task.async(fn ->
+        {:ok, socket} = :gen_tcp.accept(listener, 1_000)
+        assert {0x0C, <<4>>} = await_frame(socket, [0x0C])
+        :gen_tcp.close(socket)
+      end)
 
     assert {:error, {:disarm_failed, [{[:xarm], {:returned_error, %CommandFailed{}}}]}} =
              BB.Safety.disarm(robot)
 
     assert BB.Safety.state(robot) == :error
+    assert :ok = Task.await(disconnect)
+    shutdown_robot(peer)
   end
 
   test "Cartesian dispatch retires earlier joint targets in the same arm session" do
-    {listener, report, cmd, robot} = start_loopback_robot(__MODULE__.Cartesian)
+    %{listener: listener, report: report, cmd: cmd, robot: robot} =
+      peer = start_robot(__MODULE__.Cartesian)
+
     arm(robot, cmd)
     publish_report(robot, report)
     assert :ok = BB.Actuator.set_position(robot, :j1_motor, 0.75)
@@ -95,10 +109,13 @@ defmodule BB.Ufactory.ArmSessionTest do
     assert :ok = BB.Actuator.set_position(robot, :j1_motor, 0.25)
     assert {0x17, <<0.25::float-little-32, _::binary>>} = await_frame(cmd, [0x17])
     assert :ok = disarm_with_ack(robot, listener)
+    shutdown_robot(peer)
   end
 
   test "surviving accessories re-enable after controller restart and confirm their own disarm" do
-    {listener, _report, _cmd, robot} = start_loopback_robot(__MODULE__.Accessories, true)
+    %{listener: listener, robot: robot} =
+      peer = start_robot(__MODULE__.Accessories, gripper: true, linear_track: true)
+
     gripper = BB.Process.whereis(robot, :gripper)
     track = BB.Process.whereis(robot, :track)
     :ok = GenServer.stop(BB.Process.whereis(robot, :xarm))
@@ -135,10 +152,64 @@ defmodule BB.Ufactory.ArmSessionTest do
     assert List.last(path) == :track
     assert BB.Safety.state(robot) == :error
     Task.await(replies)
+    shutdown_with_accessories(peer, cmd)
+  end
+
+  test "a stalled controller leaves time for independent accessory disables and drops late writes" do
+    extra =
+      quote do
+        sensors do
+          sensor :wrench, {BB.Ufactory.Sensor.ForceTorque, controller: :xarm}
+        end
+      end
+
+    %{listener: listener, robot: robot, cmd: cmd} =
+      peer = start_robot(__MODULE__.Stalled, [gripper: true, linear_track: true], extra)
+
+    <<_::48, enable_ft, _::binary>> = Protocol.cmd_ft_sensor_enable(0, true)
+    assert {^enable_ft, _} = await_frame(cmd, [enable_ft])
+    arm(robot, cmd)
+    for _ <- 1..4, do: assert({_, _} = await_frame(cmd, [0x7C, enable_ft]))
+
+    controller = BB.Process.whereis(robot, :xarm)
+    :ok = :sys.suspend(controller)
+
+    try do
+      disarm = Task.async(fn -> BB.Safety.disarm(robot) end)
+      acknowledge_stop(listener)
+      writes = for _ <- 1..2, do: confirm_independent_disable(listener)
+
+      expected = [
+        Protocol.cmd_gripper_enable(0, false),
+        Protocol.cmd_linear_track_enable(0, false)
+      ]
+
+      assert Enum.sort(writes) == Enum.sort(Enum.map(expected, &wire_payload/1))
+      assert :ok = Task.await(disarm, 2_000)
+    after
+      :ok = :sys.resume(controller)
+    end
+
+    # The original controller may send safety stops on resume, but its
+    # expired accessory calls must not disable hardware in the next epoch.
+    :sys.get_state(controller)
+    assert :timeout = await_frame(cmd, [0x7C, enable_ft], 50)
+    shutdown_with_accessories(peer, cmd)
+  end
+
+  defp confirm_independent_disable(listener) do
+    {:ok, socket} = :gen_tcp.accept(listener, 2_000)
+    assert {0x7C, payload} = await_frame(socket, [0x7C])
+    echo = binary_part(payload, 0, 7)
+    :ok = :gen_tcp.send(socket, Protocol.build_frame(0, 0x7C, <<0, echo::binary>>))
+    :gen_tcp.close(socket)
+    payload
   end
 
   test "report processing and ticks proceed while a heartbeat poll is unanswered" do
-    {listener, report, cmd, robot} = start_loopback_robot(__MODULE__.Polling)
+    %{listener: listener, report: report, cmd: cmd, robot: robot} =
+      peer = start_robot(__MODULE__.Polling)
+
     arm(robot, cmd)
     controller = BB.Process.whereis(robot, :xarm)
     send(controller, :heartbeat)
@@ -148,10 +219,11 @@ defmodule BB.Ufactory.ArmSessionTest do
     assert {0x17, _} = await_frame(cmd, [0x17], 200)
     assert map_size(:sys.get_state(controller).user_state.pending) == 1
     assert :ok = disarm_with_ack(robot, listener)
+    shutdown_robot(peer)
   end
 
   test "feedback retains its receive time across a suspended controller" do
-    {_listener, report, _cmd, robot} = start_loopback_robot(__MODULE__.Feedback)
+    %{report: report, robot: robot} = peer = start_robot(__MODULE__.Feedback)
     controller = BB.Process.whereis(robot, :xarm)
     :ok = :sys.suspend(controller)
     :ok = :gen_tcp.send(report, <<87::32, 0::664>>)
@@ -168,120 +240,7 @@ defmodule BB.Ufactory.ArmSessionTest do
 
     assert :sys.get_state(controller).user_state.last_report_at ==
              System.convert_time_unit(received, :nanosecond, :millisecond)
-  end
 
-  defp wire_payload(<<_::56, payload::binary>>), do: payload
-
-  defp acknowledge_disables(socket, mode) do
-    expected = [Protocol.cmd_gripper_enable(0, false), Protocol.cmd_linear_track_enable(0, false)]
-
-    writes =
-      for _ <- 1..2 do
-        {id, 0x7C, payload} = read_register(socket, 0x7C)
-        <<host, _::binary>> = payload
-
-        echo =
-          if mode == :reject_track and host == 11,
-            do: <<11, 1, 0x90, 2>>,
-            else: binary_part(payload, 0, 7)
-
-        :ok = :gen_tcp.send(socket, Protocol.build_frame(id, 0x7C, <<0, echo::binary>>))
-        payload
-      end
-
-    assert Enum.sort(writes) == Enum.sort(Enum.map(expected, &wire_payload/1))
-  end
-
-  defp read_register(socket, register) do
-    {:ok, <<id::16, 2::16, length::16>>} = :gen_tcp.recv(socket, 6, 1000)
-    {:ok, <<actual, payload::binary>>} = :gen_tcp.recv(socket, length, 1000)
-    if actual == register, do: {id, actual, payload}, else: read_register(socket, register)
-  end
-
-  defp start_loopback_robot(robot \\ __MODULE__.Robot, accessories \\ false) do
-    {listener, port} = listen()
-    {report_listener, report_port} = listen()
-
-    Code.eval_quoted(
-      quote do
-        defmodule unquote(robot) do
-          use BB.Ufactory.Robots.XArm6,
-            host: "127.0.0.1",
-            gripper: unquote(accessories),
-            linear_track: unquote(accessories),
-            controller: [
-              port: unquote(port),
-              report_port: unquote(report_port),
-              heartbeat_interval_ms: 60_000,
-              report_stale_ms: 5_000
-            ]
-        end
-      end
-    )
-
-    start_supervised!({robot, []})
-    {:ok, cmd} = :gen_tcp.accept(listener, 1_000)
-    {:ok, report} = :gen_tcp.accept(report_listener, 1_000)
-    {:ok, _} = BB.subscribe(robot, [:sensor, :xarm])
-    {listener, report, cmd, robot}
-  end
-
-  defp listen do
-    {:ok, socket} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
-    {:ok, port} = :inet.port(socket)
-    {socket, port}
-  end
-
-  defp arm(robot, cmd) do
-    assert :ok = BB.Safety.arm(robot)
-    assert {0x0C, <<0>>} = await_frame(cmd, [{0x0C, <<0>>}])
-  end
-
-  defp publish_report(robot, socket) do
-    assert :ok = :gen_tcp.send(socket, <<87::32, 0::664>>)
-    assert_receive {:bb, [:sensor, :xarm], %Message{robot: ^robot, payload: %JointState{}}}, 1_000
-  end
-
-  defp disarm_with_ack(robot, listener) do
-    task =
-      Task.async(fn ->
-        {:ok, socket} = :gen_tcp.accept(listener, 1_000)
-        assert {0x0C, <<4>>} = await_frame(socket, [0x0C])
-        :ok = :gen_tcp.send(socket, <<0::16, 2::16, 2::16, 0x0C, 0>>)
-        :gen_tcp.close(socket)
-      end)
-
-    result = BB.Safety.disarm(robot)
-    :ok = Task.await(task)
-    result
-  end
-
-  defp await_frame(socket, registers, timeout \\ 1_000) do
-    read_matching_frame(socket, registers, System.monotonic_time(:millisecond) + timeout)
-  end
-
-  defp read_matching_frame(socket, registers, deadline) do
-    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
-
-    with {:ok, <<_transaction::16, 2::16, length::16>>} <- :gen_tcp.recv(socket, 6, remaining),
-         {:ok, <<register, payload::binary>>} <- :gen_tcp.recv(socket, length, remaining) do
-      if register in registers or {register, payload} in registers,
-        do: {register, payload},
-        else: read_matching_frame(socket, registers, deadline)
-    else
-      {:error, :timeout} -> :timeout
-    end
-  end
-
-  defp eventually(predicate, attempts \\ 100)
-  defp eventually(_predicate, 0), do: false
-
-  defp eventually(predicate, attempts) do
-    if predicate.() do
-      true
-    else
-      Process.sleep(5)
-      eventually(predicate, attempts - 1)
-    end
+    shutdown_robot(peer)
   end
 end

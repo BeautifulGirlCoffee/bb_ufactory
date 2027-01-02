@@ -5,6 +5,7 @@
 defmodule BB.Ufactory.ErrorTest do
   use ExUnit.Case, async: true
 
+  alias BB.Error.Protocol.Ufactory.CommandFailed
   alias BB.Error.Protocol.Ufactory.CommandRejected
   alias BB.Error.Protocol.Ufactory.ConnectionError
   alias BB.Error.Protocol.Ufactory.HardwareFault
@@ -79,6 +80,15 @@ defmodule BB.Ufactory.ErrorTest do
       error = ConnectionError.exception(host: "localhost", port: 502, reason: :econnrefused)
       assert Severity.severity(error) == :error
     end
+  end
+
+  test "a failed operation is an error and preserves an existing controller rejection" do
+    assert {:error, %CommandFailed{} = failure} = CommandFailed.reply(:disarm, :timeout)
+    assert Severity.severity(failure) == :error
+    assert Exception.message(failure) == "UFactory disarm failed: :timeout"
+
+    rejection = CommandRejected.exception(register: 0x0B, status_byte: 0x40)
+    assert {:error, ^rejection} = CommandFailed.reply(:disarm, rejection)
   end
 
   # ── CommandRejected ────────────────────────────────────────────────────────

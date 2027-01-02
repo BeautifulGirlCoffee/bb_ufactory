@@ -36,7 +36,7 @@ defmodule BB.Ufactory.SimulatorCase do
 
         test "my pick pose is reachable" do
           {:ok, cmd} = connect_command()
-          prepare_arm(cmd)
+          :ok = prepare_arm(cmd)
           assert {:ok, true} = reachable?(cmd, {300.0, 0.0, 200.0, 3.14, 0.0, 0.0})
         end
       end

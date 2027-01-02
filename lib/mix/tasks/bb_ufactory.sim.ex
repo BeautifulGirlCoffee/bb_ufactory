@@ -46,126 +46,12 @@ defmodule Mix.Tasks.BbUfactory.Sim do
   use Mix.Task
 
   alias BB.Ufactory.Simulator
-
-  @default_image "danielwang123321/uf-ubuntu-docker"
-  @default_name "bb_ufactory_sim"
-
-  # Model → "<axes> <device_type>" arguments for /xarm_scripts/xarm_start.sh
-  @models %{
-    "xarm5" => ["5", "5"],
-    "xarm6" => ["6", "6"],
-    "xarm7" => ["7", "7"],
-    "lite6" => ["6", "9"],
-    "xarm850" => ["6", "12"]
-  }
-
-  @ports ~w(18333 502 503 504 30000 30001 30002 30003)
+  alias BB.Ufactory.Simulator.CLI
 
   @impl Mix.Task
   def run(argv) do
-    {opts, args} = OptionParser.parse!(argv, strict: [image: :string, name: :string])
-    image = opts[:image] || @default_image
-    name = opts[:name] || @default_name
-
-    # Compile and load this library's modules WITHOUT starting the host
-    # application — a consumer's app may attempt hardware connections on
-    # boot, which a tooling task must never trigger.
+    # Load the library without starting a host app that may connect to hardware.
     Mix.Task.run("compile")
-
-    case args do
-      ["start"] -> start(image, name, "xarm6")
-      ["start", model] -> start(image, name, model)
-      ["stop"] -> stop(name)
-      ["status"] -> status(name)
-      ["logs"] -> logs(name)
-      _ -> Mix.raise("Usage: mix bb_ufactory.sim start [MODEL] | stop | status | logs")
-    end
-  end
-
-  defp start(image, name, model) do
-    firmware_args =
-      Map.get(@models, model) ||
-        Mix.raise(
-          "Unknown model #{inspect(model)} — expected one of: " <>
-            Enum.map_join(@models, ", ", fn {model_name, _args} -> model_name end)
-        )
-
-    # Always recreate so a previously started firmware (possibly a different
-    # model) is fully torn down.
-    docker(["rm", "-f", name], ok_to_fail: true)
-
-    port_flags = Enum.flat_map(@ports, fn p -> ["-p", "#{p}:#{p}"] end)
-
-    # -it: the image's entrypoint is a bare shell that exits without a TTY.
-    # --platform: the image is amd64-only; ARM hosts run it under emulation.
-    {_, 0} =
-      docker(
-        ["run", "-dit", "--platform", "linux/amd64", "--name", name] ++
-          port_flags ++ [image]
-      )
-
-    Mix.shell().info("Container #{name} started.")
-
-    Mix.shell().info(
-      "Starting #{model} firmware (xarm_start.sh #{Enum.join(firmware_args, " ")})..."
-    )
-
-    {_, 0} = docker(["exec", "-d", name, "/xarm_scripts/xarm_start.sh" | firmware_args])
-
-    Mix.shell().info("Waiting for firmware readiness (protocol-level probe)...")
-
-    case Simulator.wait_until_ready(timeout: 90_000) do
-      :ok ->
-        Mix.shell().info("Simulator ready (#{model}). Studio UI: http://127.0.0.1:18333")
-        Mix.shell().info("Run tests with: SIM_MODEL=#{model} mix test --include simulator")
-
-      {:error, :timeout} ->
-        Mix.raise("Firmware did not become ready within 90s — check: mix bb_ufactory.sim logs")
-    end
-  end
-
-  defp stop(name) do
-    case docker(["rm", "-f", name], ok_to_fail: true) do
-      {_, 0} -> Mix.shell().info("Container #{name} removed.")
-      _ -> Mix.shell().info("Container #{name} was not running.")
-    end
-  end
-
-  defp status(name) do
-    case docker(["ps", "-q", "-f", "name=^#{name}$"], ok_to_fail: true) do
-      {out, 0} when out != "" ->
-        Mix.shell().info("Container: running")
-
-        if Simulator.available?() do
-          Mix.shell().info("Firmware: ready (command + report sockets answering)")
-        else
-          Mix.shell().info("Firmware: NOT ready (still booting, or not started)")
-        end
-
-      _ ->
-        Mix.shell().info("Container: not running")
-    end
-  end
-
-  defp logs(name) do
-    {out, _} = docker(["logs", "--tail", "200", name], ok_to_fail: true)
-    Mix.shell().info(out)
-  end
-
-  defp docker(args, opts \\ []) do
-    {out, exit_code} = System.cmd("docker", args, stderr_to_stdout: true)
-
-    if exit_code != 0 and not Keyword.get(opts, :ok_to_fail, false) do
-      Mix.raise("docker #{Enum.join(args, " ")} failed (exit #{exit_code}):\n#{out}")
-    end
-
-    {String.trim(out), exit_code}
-  rescue
-    e in ErlangError ->
-      if e.original == :enoent do
-        Mix.raise("The docker CLI was not found on PATH — install Docker to use the simulator.")
-      else
-        reraise e, __STACKTRACE__
-      end
+    CLI.run(argv, &System.cmd("docker", &1, stderr_to_stdout: true), Simulator)
   end
 end

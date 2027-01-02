@@ -18,6 +18,7 @@ defmodule BB.Ufactory.Actuator.GripperTest do
   alias BB.Message.Actuator.BeginMotion
   alias BB.Message.Actuator.Command
   alias BB.Ufactory.Actuator.Gripper
+  alias BB.Ufactory.ArmSession
   alias BB.Ufactory.Protocol
 
   defp make_state(opts \\ []) do
@@ -36,6 +37,20 @@ defmodule BB.Ufactory.Actuator.GripperTest do
 
   # ── init/1 ───────────────────────────────────────────────────────────────────
 
+  test "an undeclared Hold payload cannot move the gripper" do
+    state = make_state()
+    reject(&BB.Process.call/3)
+
+    assert {:reply, {:error, {:unsupported_command, Command.Hold}}, ^state} =
+             Gripper.handle_command(Command.Hold.new!(:gripper, []), state)
+  end
+
+  test "a speed update cannot silently lose the accessory's re-arm registration" do
+    opts = [speed: 1500]
+    state = Map.put(make_state(), :options, Map.new(opts))
+    assert {:error, :accessory_not_registered} = Gripper.handle_options(opts, state)
+  end
+
   describe "init/1" do
     test "stores controller and speed in state without sending hardware commands" do
       BB.Process
@@ -45,6 +60,54 @@ defmodule BB.Ufactory.Actuator.GripperTest do
       assert {:ok, state} = Gripper.init(opts)
       assert state.controller == :xarm
       assert state.speed == 1500
+    end
+
+    test "calibrated limits round toward representable positions and cap the setup speed" do
+      profile = %BB.Actuator.MotorProfile{
+        motor_lower: 0.01001,
+        motor_upper: 0.04009,
+        motor_velocity_limit: 0.01205
+      }
+
+      opts = [
+        bb: %{robot: TestRobot, path: [:gripper]},
+        controller: :xarm,
+        meters_per_pulse: 0.0001,
+        motor_profile: profile
+      ]
+
+      BB.Process
+      |> expect(:call, fn TestRobot, :xarm, {:register_arm_frames, :gripper, [_, speed]} ->
+        assert speed == Protocol.cmd_gripper_speed(0, 120)
+        :ok
+      end)
+      |> expect(:call, fn TestRobot, :xarm, {:send_motion, nil, frame} ->
+        assert frame == Protocol.cmd_gripper_position(0, 101)
+        :ok
+      end)
+      |> expect(:call, fn TestRobot, :xarm, {:send_motion, nil, frame} ->
+        assert frame == Protocol.cmd_gripper_position(0, 400)
+        :ok
+      end)
+
+      BB |> stub(:publish, fn _, _, _ -> :ok end)
+      assert {:ok, state} = Gripper.init(opts)
+      assert {:noreply, state} = Gripper.handle_command(position_msg(-1.0), state)
+      assert {:noreply, _} = Gripper.handle_command(position_msg(1.0e308), state)
+    end
+
+    test "invalid scales and limits that contain no whole pulse fail before registration" do
+      opts = [bb: %{robot: TestRobot, path: [:gripper]}, controller: :xarm]
+
+      for scale <- [-0.1, 0.0, 1.0e-300, 1.0e308] do
+        assert {:stop, %CommandFailed{reason: :invalid_scale}} =
+                 Gripper.init([meters_per_pulse: scale] ++ opts)
+      end
+
+      profile = %BB.Actuator.MotorProfile{motor_lower: 0.01001, motor_upper: 0.01009}
+
+      assert {:stop, %CommandFailed{reason: :unrepresentable_motor_limits}} =
+               Gripper.init([meters_per_pulse: 0.0001, motor_profile: profile] ++ opts)
     end
 
     test "stores custom speed from options" do
@@ -263,7 +326,10 @@ defmodule BB.Ufactory.Actuator.GripperTest do
       expected_frame = Protocol.cmd_gripper_enable(0, false)
 
       BB.Process
-      |> expect(:call, fn TestRobot, :xarm, {:send_and_recv, frame} ->
+      |> expect(:call, fn TestRobot,
+                          :xarm,
+                          {:disarm_request, _, {:send_and_recv, frame}},
+                          1_000 ->
         assert frame == expected_frame
         {:ok, {0x7C, 0, binary_part(frame, 7, 7)}, <<>>}
       end)
@@ -272,9 +338,59 @@ defmodule BB.Ufactory.Actuator.GripperTest do
       assert :ok = Gripper.disarm(opts)
     end
 
+    test "disables over a fresh socket after the controller and its table are lost" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listener)
+      table = :ets.new(ArmSession.table_name(TestRobot, :xarm), [:named_table])
+      :ets.insert(table, {:endpoint, {"127.0.0.1", port}})
+      owner = self()
+
+      BB.Safety
+      |> expect(:register, fn Gripper, registration ->
+        send(owner, {:disarm, registration[:opts]})
+        :ok
+      end)
+
+      BB.Process |> expect(:call, fn _, _, {:register_arm_frames, _, _} -> :ok end)
+      assert {:ok, _} = Gripper.init(bb: %{robot: TestRobot, path: [:gripper]}, controller: :xarm)
+      assert_receive {:disarm, opts}
+      :ets.delete(table)
+      BB.Process |> expect(:call, fn _, _, _, _ -> exit(:noproc) end)
+      frame = Protocol.cmd_gripper_enable(0, false)
+
+      server =
+        Task.async(fn ->
+          {:ok, socket} = :gen_tcp.accept(listener, 1_000)
+          assert {:ok, ^frame} = :gen_tcp.recv(socket, byte_size(frame), 1_000)
+          echo = binary_part(frame, 7, 7)
+          :gen_tcp.send(socket, Protocol.build_frame(0, 0x7C, <<0, echo::binary>>))
+        end)
+
+      assert :ok = Gripper.disarm(opts)
+      assert :ok = Task.await(server)
+    end
+
+    test "does not retry an explicit accessory rejection on a fresh socket" do
+      {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+      {:ok, port} = :inet.port(listener)
+      BB.Process |> expect(:call, fn _, _, _, _ -> {:ok, {0x7C, 0x40, <<>>}, <<>>} end)
+
+      assert {:error, %CommandFailed{reason: {:unconfirmed, _}}} =
+               Gripper.disarm(
+                 bb: %{robot: TestRobot},
+                 controller: :xarm,
+                 endpoint: {"127.0.0.1", port}
+               )
+
+      assert {:error, :timeout} = :gen_tcp.accept(listener, 25)
+    end
+
     test "returns an error even when controller call fails" do
       BB.Process
-      |> expect(:call, fn TestRobot, :xarm, {:send_and_recv, _frame} ->
+      |> expect(:call, fn TestRobot,
+                          :xarm,
+                          {:disarm_request, _, {:send_and_recv, _frame}},
+                          1_000 ->
         {:error, :noproc}
       end)
 
@@ -284,7 +400,10 @@ defmodule BB.Ufactory.Actuator.GripperTest do
 
     test "returns an error even when controller process is down" do
       BB.Process
-      |> expect(:call, fn TestRobot, :xarm, {:send_and_recv, _frame} ->
+      |> expect(:call, fn TestRobot,
+                          :xarm,
+                          {:disarm_request, _, {:send_and_recv, _frame}},
+                          1_000 ->
         raise "process down"
       end)
 

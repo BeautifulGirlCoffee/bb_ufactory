@@ -26,6 +26,9 @@ defmodule BB.Ufactory.Robots.XArm6Test do
 
   @pi :math.pi()
 
+  alias BB.Collision
+  alias BB.Math.{Transform, Vec3}
+  alias BB.Robot.Kinematics
   alias BB.Ufactory.Robots.XArm6
   alias Spark.Dsl.Extension
 
@@ -106,6 +109,10 @@ defmodule BB.Ufactory.Robots.XArm6Test do
   describe "use BB.Ufactory.Robots.XArm6" do
     alias BB.Ufactory.Robots.XArm6Test.{QuickStart, WithAccessories}
 
+    defmodule NoCartesian do
+      use BB.Ufactory.Robots.XArm6, cartesian: false
+    end
+
     test "quick-start module defines the full 6-joint robot" do
       robot = QuickStart.robot()
 
@@ -122,10 +129,6 @@ defmodule BB.Ufactory.Robots.XArm6Test do
     end
 
     test "cartesian: false omits the cartesian actuator" do
-      defmodule NoCartesian do
-        use BB.Ufactory.Robots.XArm6, cartesian: false
-      end
-
       refute Map.has_key?(NoCartesian.robot().actuators, :cartesian)
     end
 
@@ -175,6 +178,57 @@ defmodule BB.Ufactory.Robots.XArm6Test do
     test "derived robot supervisor starts in kinematic simulation" do
       pid = start_supervised!({QuickStart, simulation: :kinematic})
       assert Process.alive?(pid)
+    end
+  end
+
+  describe "nominal geometry" do
+    defmodule WithGeometry do
+      use BB.Ufactory.Robots.XArm6, collision_geometry: :boxes
+    end
+
+    test "the wrist points down at zero and J1 carries the flange around the base" do
+      for {j1, x, y} <- [{0.0, 0.207, 0.0}, {@pi / 2, 0.0, 0.207}] do
+        pose = Kinematics.forward_kinematics(XArm6.robot(), %{j1: j1}, :link6)
+        position = Transform.get_translation(pose)
+        assert_in_delta position.x, x, 1.0e-8
+        assert_in_delta position.y, y, 1.0e-8
+        assert_in_delta position.z, 0.112, 1.0e-8
+        assert_in_delta elem(pose.m, 10), -1.0, 1.0e-8
+      end
+    end
+
+    test "link boxes follow the joints and leave the zero pose clear" do
+      robot = WithGeometry.robot()
+      assert length(robot.links.link2.collisions) == 2
+      assert [] == Collision.detect_self_collisions(robot, %{})
+      folded = %{j2: 1.8, j3: -1.0, j5: 3.0}
+
+      assert Enum.any?(Collision.detect_self_collisions(robot, folded), fn hit ->
+               Enum.sort([hit.link_a, hit.link_b]) == [:base, :link6]
+             end)
+
+      obstacle = Collision.obstacle(:sphere, Vec3.new(0.207, 0.0, 0.12), 0.005)
+      assert Collision.collides_with?(robot, %{}, [obstacle])
+      refute Collision.collides_with?(robot, %{j1: @pi / 2}, [obstacle])
+      refute Collision.collides_with?(XArm6.robot(), %{}, [obstacle])
+    end
+
+    test "URDF exports parent-frame translations, local Z axes and full box sizes" do
+      assert {:ok, xml} = XArm6.urdf(WithGeometry)
+      assert length(Regex.scan(~r/<axis xyz="0 0 1"/, xml)) == 6
+      assert xml =~ ~s(xyz="0.0775 0.3425 0" rpy="-1.570796 0 0")
+      assert xml =~ ~s(xyz="0.076 0.097 0" rpy="-1.570796 0 0")
+      assert xml =~ ~s(box size="0.156 0.128 0.156")
+      assert {:ok, bare} = XArm6.urdf()
+      refute bare =~ "<collision"
+    end
+
+    test "rejects unknown collision models" do
+      assert_raise ArgumentError, ~r/collision_geometry/, fn ->
+        defmodule BadGeometry do
+          use BB.Ufactory.Robots.XArm6, collision_geometry: :mesh
+        end
+      end
     end
   end
 

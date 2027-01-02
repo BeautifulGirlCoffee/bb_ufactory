@@ -15,7 +15,7 @@ concurrency:
 
 env:
   ELIXIR_VERSION: "1.20.5"
-  OTP_VERSION: "29.1.3"
+  OTP_VERSION: "29.2.1"
 
 jobs:
   check:
@@ -24,6 +24,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          # Include the base parent of the pull request merge commit.
+          fetch-depth: 2
 
       - name: Set up BEAM
         id: beam
@@ -43,15 +46,31 @@ jobs:
             mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-
 
       - name: Install dependencies
-        run: mix deps.get
+        run: mix deps.get --check-locked
 
-      # Runs the full ex_check suite: compiler (warnings-as-errors), formatter,
-      # credo --strict, dialyzer, doctor, ex_doc, unit tests with coverage,
-      # hex_audit, mix_audit, sobelow, reach (architecture policy + strict smell checks,
-      # per .reach.exs), unused_deps, and reuse (via the fsfe/reuse Docker
-      # image, per .check.exs). Dialyzer PLTs live in _build and are cached.
-      - name: Run mix check
-        run: mix check
+      # Run the same tools as local mix check --no-retry. Give Plumbline
+      # its own step so GitHub shows the exact check and coverage results.
+      - name: Run compiler, randomized ExCoveralls, docs, audits, Sobelow, Reach and REUSE
+        run: mix check --no-retry --except plumbline
+
+      - name: Enforce Plumbline Level 5 and reviewed contracts
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          lock=test/plumbline/standard.lock
+          grep -Fxq 'through type_checked' "$lock"
+          if [[ -n "$BASE_SHA" ]]; then
+            # A new project can adopt a lock. Subsequent pull requests must
+            # preserve the reviewed contracts and minimums from the base.
+            base_lock=$(git ls-tree --name-only "$BASE_SHA" -- "$lock")
+            if [[ -n "$base_lock" ]]; then
+              export PLUMBLINE_BASE_LOCK="$RUNNER_TEMP/plumbline-base.lock"
+              git show "$BASE_SHA:$lock" > "$PLUMBLINE_BASE_LOCK"
+            fi
+          fi
+          mix plumbline.ci
+          mix plumbline --report
 
   simulator:
     name: Simulator (${{ matrix.model }})
@@ -82,7 +101,7 @@ jobs:
             mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-
 
       - name: Install dependencies
-        run: mix deps.get
+        run: mix deps.get --check-locked
 
       - name: Compile tests
         env:
@@ -144,7 +163,7 @@ jobs:
             mix-${{ runner.os }}-${{ steps.beam.outputs.otp-version }}-${{ steps.beam.outputs.elixir-version }}-
 
       - name: Install dependencies
-        run: mix deps.get
+        run: mix deps.get --check-locked
 
       # Idempotent auto-publish: only publish when mix.exs carries a version
       # hex.pm has not seen. Merges that don't bump the version skip
