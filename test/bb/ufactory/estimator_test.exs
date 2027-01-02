@@ -52,6 +52,14 @@ defmodule BB.Ufactory.EstimatorTest do
     assert Velocity.max_rate(max_rate: ~u(50 hertz)) == ~u(50 hertz)
   end
 
+  test "joint source accepts the original envelope only on its controller topic" do
+    source = [:sensor, :xarm]
+    msg = JointState.new!(:xarm, names: [:j1], positions: [0.0])
+    assert {:input, ^msg} = Ufactory.Sensor.JointState.input_event(source, {:bb, source, msg})
+    refute Ufactory.Sensor.JointState.input_event(source, {:bb, [:sensor, :other], msg})
+    refute Ufactory.Sensor.JointState.input_event(source, {:bb, source, pose(10, 0.0, 0.0)})
+  end
+
   test "joint estimates require matching names and a full set of numeric positions" do
     {:ok, state} = Velocity.init([])
     msg = JointState.new!(:xarm, names: [:j1], positions: [0.0])
@@ -85,6 +93,19 @@ defmodule BB.Ufactory.EstimatorTest do
     assert reset.payload.force.x == 4.0
     assert {:ok, %{previous: nil}} = FilteredWrench.handle_options([], state)
     assert FilteredWrench.max_rate([]) == nil
+  end
+
+  test "contact telemetry distinguishes an inactive estimate from a missing status" do
+    attrs = [force_n: 0.0, torque_nm: 0.0]
+
+    assert {:error, _} = Ufactory.Message.Contact.new(:xarm, attrs)
+    assert {:ok, message} = Ufactory.Message.Contact.new(:xarm, [active?: false] ++ attrs)
+
+    assert message.payload == %Ufactory.Message.Contact{
+             active?: false,
+             force_n: 0.0,
+             torque_nm: 0.0
+           }
   end
 
   test "contact uses magnitudes, torque and hysteresis with no implicit limit" do

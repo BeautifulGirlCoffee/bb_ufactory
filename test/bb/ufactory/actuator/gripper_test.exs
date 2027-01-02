@@ -37,6 +37,20 @@ defmodule BB.Ufactory.Actuator.GripperTest do
 
   # ── init/1 ───────────────────────────────────────────────────────────────────
 
+  test "an undeclared Hold payload cannot move the gripper" do
+    state = make_state()
+    reject(&BB.Process.call/3)
+
+    assert {:reply, {:error, {:unsupported_command, Command.Hold}}, ^state} =
+             Gripper.handle_command(Command.Hold.new!(:gripper, []), state)
+  end
+
+  test "a speed update cannot silently lose the accessory's re-arm registration" do
+    opts = [speed: 1500]
+    state = Map.put(make_state(), :options, Map.new(opts))
+    assert {:error, :accessory_not_registered} = Gripper.handle_options(opts, state)
+  end
+
   describe "init/1" do
     test "stores controller and speed in state without sending hardware commands" do
       BB.Process

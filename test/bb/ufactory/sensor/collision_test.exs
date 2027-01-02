@@ -140,6 +140,12 @@ defmodule BB.Ufactory.Sensor.CollisionTest do
       assert {:ok, _state} = Collision.init(make_opts(sensitivity: 1))
     end
 
+    test "subscribes even when the controller exits during configuration" do
+      stub(BB.Process, :call, fn TestRobot, :xarm, _ -> exit(:noproc) end)
+      expect(BB, :subscribe, fn TestRobot, [:sensor, :xarm, :arm_status] -> :ok end)
+      assert {:ok, %{controller: :xarm}} = Collision.init(make_opts(sensitivity: 3))
+    end
+
     test "completes init even when config send fails" do
       BB.Process
       |> stub(:call, fn _robot, _controller, {:send_command, _} -> {:error, :closed} end)

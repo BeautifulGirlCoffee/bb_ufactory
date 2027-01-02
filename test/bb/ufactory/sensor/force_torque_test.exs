@@ -105,6 +105,12 @@ defmodule BB.Ufactory.Sensor.ForceTorqueTest do
       assert {:ok, _state} = ForceTorque.init(opts)
     end
 
+    test "subscribes even when the controller exits during configuration" do
+      stub(BB.Process, :call, fn TestRobot, :xarm, _ -> exit(:noproc) end)
+      expect(BB, :subscribe, fn TestRobot, [:sensor, :xarm, :wrench] -> :ok end)
+      assert {:ok, %{controller: :xarm}} = ForceTorque.init(make_opts())
+    end
+
     test "completes init even when enable command fails" do
       BB.Process
       |> stub(:call, fn _robot, _controller, _msg -> {:error, :closed} end)

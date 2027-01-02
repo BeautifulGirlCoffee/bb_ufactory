@@ -23,24 +23,8 @@ defmodule BB.Ufactory.Actuator.JointTest do
   @j2_lower -2.059488
   @j2_upper 2.094395
 
-  # xArm6 model config
-  @model_config %{
-    joints: 6,
-    max_speed_rads: @pi,
-    limits: [
-      {-@two_pi, @two_pi},
-      {@j2_lower, @j2_upper},
-      {-3.926990, 0.191986},
-      {-@two_pi, @two_pi},
-      {-1.692969, @pi},
-      {-@two_pi, @two_pi}
-    ]
-  }
-
   defp make_ets do
-    ets = :ets.new(:joint_test_ets, [:public, :set])
-    for i <- 1..6, do: :ets.insert(ets, {i, nil, nil, nil, nil, nil})
-    :ets.insert(ets, {:arm, 0, 0, nil})
+    ets = TestRobot.make_ets()
     :ets.insert(ets, {:arm_epoch, @epoch})
     :ets.insert(ets, {:feedback_until, System.monotonic_time(:millisecond) + 1000})
     ets
@@ -52,8 +36,8 @@ defmodule BB.Ufactory.Actuator.JointTest do
       joint: joint,
       controller: :xarm,
       ets: ets,
-      limits: Enum.at(@model_config.limits, joint - 1),
-      max_speed: @model_config.max_speed_rads
+      limits: TestRobot.joint_limits(joint),
+      max_speed: TestRobot.max_speed()
     }
   end
 
@@ -73,7 +57,7 @@ defmodule BB.Ufactory.Actuator.JointTest do
 
       BB.Process
       |> expect(:call, fn TestRobot, :xarm, :get_ets -> ets end)
-      |> expect(:call, fn TestRobot, :xarm, :get_model_config -> @model_config end)
+      |> expect(:call, fn TestRobot, :xarm, :get_model_config -> TestRobot.model_config() end)
 
       opts = [bb: %{robot: TestRobot, path: [:j2, :motor]}, joint: 2, controller: :xarm]
       assert {:ok, state} = Joint.init(opts)
@@ -91,7 +75,7 @@ defmodule BB.Ufactory.Actuator.JointTest do
       BB.Process
       |> stub(:call, fn
         TestRobot, :xarm, :get_ets -> ets
-        TestRobot, :xarm, :get_model_config -> @model_config
+        TestRobot, :xarm, :get_model_config -> TestRobot.model_config()
       end)
 
       # Joint 1 should have ±2π limits
@@ -106,7 +90,7 @@ defmodule BB.Ufactory.Actuator.JointTest do
       BB.Process
       |> stub(:call, fn
         TestRobot, :xarm, :get_ets -> ets
-        TestRobot, :xarm, :get_model_config -> @model_config
+        TestRobot, :xarm, :get_model_config -> TestRobot.model_config()
       end)
 
       # bb builds this from the robot topology's `limit do ... end` block —
@@ -130,7 +114,7 @@ defmodule BB.Ufactory.Actuator.JointTest do
       BB.Process
       |> stub(:call, fn
         TestRobot, :xarm, :get_ets -> ets
-        TestRobot, :xarm, :get_model_config -> @model_config
+        TestRobot, :xarm, :get_model_config -> TestRobot.model_config()
       end)
 
       BB |> stub(:publish, fn _, _, _ -> :ok end)
@@ -167,7 +151,7 @@ defmodule BB.Ufactory.Actuator.JointTest do
       BB.Process
       |> stub(:call, fn
         TestRobot, :xarm, :get_ets -> ets
-        TestRobot, :xarm, :get_model_config -> @model_config
+        TestRobot, :xarm, :get_model_config -> TestRobot.model_config()
       end)
 
       profile = %BB.Actuator.MotorProfile{motor_lower: -100.0, motor_upper: 100.0}
@@ -196,7 +180,7 @@ defmodule BB.Ufactory.Actuator.JointTest do
       BB.Process
       |> stub(:call, fn
         TransmissionRobot, :xarm, :get_ets -> ets
-        TransmissionRobot, :xarm, :get_model_config -> @model_config
+        TransmissionRobot, :xarm, :get_model_config -> TestRobot.model_config()
       end)
 
       opts = [bb: %{robot: TransmissionRobot, path: [:j2, :motor]}, joint: 2, controller: :xarm]
@@ -213,7 +197,7 @@ defmodule BB.Ufactory.Actuator.JointTest do
       BB.Process
       |> stub(:call, fn
         TestRobot, :xarm, :get_ets -> ets
-        TestRobot, :xarm, :get_model_config -> @model_config
+        TestRobot, :xarm, :get_model_config -> TestRobot.model_config()
       end)
 
       # A manual subscription would double-deliver every pubsub command: the
@@ -233,7 +217,7 @@ defmodule BB.Ufactory.Actuator.JointTest do
       BB.Process
       |> stub(:call, fn
         TestRobot, :xarm, :get_ets -> ets
-        TestRobot, :xarm, :get_model_config -> @model_config
+        TestRobot, :xarm, :get_model_config -> TestRobot.model_config()
       end)
 
       # joint 7 on a 6-joint model: previously init succeeded with nil limits
@@ -260,6 +244,56 @@ defmodule BB.Ufactory.Actuator.JointTest do
   # ── handle_command: Command.Position ─────────────────────────────────────────
 
   describe "handle_command(%Command.Position{}, state)" do
+    test "an absent or stale epoch cannot write a target and a missing table fails closed" do
+      ets = make_ets()
+      state = make_state(ets)
+      message = position_msg(0.25)
+      reject(&BB.publish/3)
+
+      for epoch <- [nil, @epoch - 1] do
+        assert {:reply, {:error, %CommandFailed{reason: :inactive_arm_epoch}}, ^state} =
+                 Joint.handle_command(%{message | arm_epoch: epoch}, state)
+      end
+
+      assert [{2, nil, nil, nil, nil, nil}] = :ets.lookup(ets, 2)
+      :ets.delete(ets)
+
+      assert {:reply, {:error, %CommandFailed{reason: :inactive_arm_epoch}}, ^state} =
+               Joint.handle_command(%{message | arm_epoch: @epoch}, state)
+    end
+
+    test "an epoch check alone cannot authorize a write after table access is lost" do
+      ets = make_ets()
+      :ets.setopts(ets, protection: :protected)
+      state = make_state(ets)
+      msg = %{position_msg(0.25) | arm_epoch: @epoch}
+
+      # A non-owner can read this epoch but gets the same write failure
+      # as a controller table disappearing between the lookup and insert.
+      command = Task.async(fn -> Joint.handle_command(msg, state) end)
+
+      assert {:reply, {:error, %CommandFailed{reason: :controller_unavailable}}, ^state} =
+               Task.await(command)
+
+      assert [{2, nil, nil, nil, nil, nil}] = :ets.lookup(ets, 2)
+      refute :ets.member(ets, {:rate_limits, 2})
+    end
+
+    test "a target for a missing row has no fabricated position or torque" do
+      ets = make_ets()
+      :ets.delete(ets, 2)
+      state = make_state(ets)
+
+      expect(BB, :publish, fn TestRobot, [:actuator | _], %Message{payload: %BeginMotion{}} ->
+        :ok
+      end)
+
+      message = %{position_msg(0.25) | arm_epoch: @epoch}
+
+      assert {:noreply, ^state} = Joint.handle_command(message, state)
+      assert [{2, nil, nil, 0.25, nil, @epoch}] = :ets.lookup(ets, 2)
+    end
+
     test "writes set_position to ETS for an in-range position" do
       ets = make_ets()
       :ets.insert(ets, {2, 0.5, 0.1, nil, nil, nil})

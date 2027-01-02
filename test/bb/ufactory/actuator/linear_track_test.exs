@@ -17,6 +17,7 @@ defmodule BB.Ufactory.Actuator.LinearTrackTest do
   alias BB.Message
   alias BB.Message.Actuator.BeginMotion
   alias BB.Message.Actuator.Command
+  alias BB.Ufactory.Accessory
   alias BB.Ufactory.Actuator.LinearTrack
   alias BB.Ufactory.Protocol
 
@@ -181,6 +182,18 @@ defmodule BB.Ufactory.Actuator.LinearTrackTest do
 
       opts = [bb: %{robot: TestRobot, path: [:linear_track]}, controller: :xarm]
       assert {:ok, _state} = LinearTrack.init(opts)
+    end
+
+    test "a lost controller leaves the setup frame registered for its replacement" do
+      expect(BB.Process, :call, fn TestRobot, :xarm, {:register_arm_frames, :linear_track, _} ->
+        exit(:noproc)
+      end)
+
+      assert {:ok, _} =
+               LinearTrack.init(bb: %{robot: TestRobot, path: [:linear_track]}, controller: :xarm)
+
+      assert Accessory.registrations(TestRobot, :xarm) ==
+               [linear_track: [Protocol.cmd_linear_track_enable(0, true)]]
     end
 
     test "registers the enable frame with the controller instead of eagerly enabling" do
@@ -410,6 +423,34 @@ defmodule BB.Ufactory.Actuator.LinearTrackTest do
 
       assert_receive {:frame_sent, _spd_frame}, 500
       assert_receive {:frame_sent, ^expected_pos_frame}, 500
+    end
+
+    test "a truncated position response cannot trigger a brake movement" do
+      expect(BB.Process, :call, fn TestRobot, :xarm, {:send_and_recv, _} ->
+        {:ok, {0x7C, 0, <<0x0B, 1, 3, 4>>}, <<>>}
+      end)
+
+      state = make_state()
+      stop = Command.Stop.new!(:linear_track, mode: :immediate)
+
+      assert {:reply, {:error, %CommandFailed{reason: :position_unknown}}, ^state} =
+               LinearTrack.handle_command(stop, state)
+    end
+
+    test "a rejected speed write aborts Stop before sending a position or announcing motion" do
+      {_, speed} = Protocol.cmd_linear_track_move(0, 25.0, 200)
+
+      BB.Process
+      |> expect(:call, fn TestRobot, :xarm, {:send_and_recv, _} -> track_read_response(25.0) end)
+      |> expect(:call, fn TestRobot, :xarm, {:send_motion, nil, ^speed} -> {:error, :closed} end)
+
+      reject(&BB.publish/3)
+      stop = Command.Stop.new!(:linear_track, mode: :immediate)
+      state = make_state()
+
+      assert {:reply, {:error, %CommandFailed{operation: :linear_track_stop, reason: :closed}},
+              ^state} =
+               LinearTrack.handle_command(stop, state)
     end
 
     test "an out-of-stroke read cannot turn Stop into a move to the nearest limit" do

@@ -34,9 +34,12 @@ defmodule BB.Ufactory.OptionsTest do
     BB.subscribe(robot, [:param_rejected])
     pid = BB.Process.whereis(robot, :xarm)
     original = user(pid)
+    publish_report(robot, peer.report)
+    sample = user(pid).last_report_at
     set(robot, :stale, 125)
     assert eventually(fn -> user(pid).report_stale_ms == 125 end)
     assert :sys.get_state(pid).resolved_opts[:report_stale_ms] == 125
+    assert :ets.lookup(user(pid).ets, :feedback_until) == [{:feedback_until, sample + 125}]
     assert {:ok, 125} = Parameter.get(robot, [:stale])
 
     set(robot, :interval, 30_000)

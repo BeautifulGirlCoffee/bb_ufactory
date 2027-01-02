@@ -32,6 +32,7 @@ defmodule BB.Ufactory.SimulatorSupportTest do
 
     test "available?/1 returns false", %{opts: opts} do
       refute Simulator.available?(opts)
+      refute Simulator.available?(Keyword.put(opts, :host, nil))
     end
 
     test "wait_until_ready/1 times out with an error tuple", %{opts: opts} do
@@ -129,6 +130,13 @@ defmodule BB.Ufactory.SimulatorSupportTest do
     assert {:ok, ^frame} = :gen_tcp.recv(peer, byte_size(frame), 1_000)
   end
 
+  defp expect_setup(peer) do
+    expect_frame(peer, Protocol.cmd_clean_error(0))
+    expect_frame(peer, Protocol.cmd_clean_warn(1))
+    expect_frame(peer, Protocol.cmd_enable(2, true))
+    expect_frame(peer, Protocol.cmd_set_mode(3, 0))
+  end
+
   defp reply(peer, <<id::16, _::32, register, _::binary>> = request, data) do
     expect_frame(peer, request)
     :ok = :gen_tcp.send(peer, Protocol.build_frame(id, register, <<0, data::binary>>))
@@ -198,6 +206,16 @@ defmodule BB.Ufactory.SimulatorSupportTest do
       assert {:ok, {0x0F, 0, <<0, 0>>}, <<>>} = Task.await(result)
     end
 
+    test "a command with no deadline still waits for the matching transaction" do
+      {client, peer} = command_pair()
+      frame = Protocol.cmd_get_error(3)
+      result = Task.async(fn -> Simulator.command(client, frame, :infinity) end)
+      expect_frame(peer, frame)
+      :ok = :gen_tcp.send(peer, Protocol.build_frame(2, 0x0F, <<0, 31, 0>>))
+      :ok = :gen_tcp.send(peer, Protocol.build_frame(3, 0x0F, <<0, 0, 0>>))
+      assert {:ok, {0x0F, 0, <<0, 0>>}, <<>>} = Task.await(result, 1_000)
+    end
+
     test "incomplete command replies time out and a closed socket refuses commands" do
       {client, peer} = command_pair()
       :ok = :gen_tcp.send(peer, Protocol.build_frame(0, 0x0F, <<0, 0, 0>>))
@@ -208,20 +226,21 @@ defmodule BB.Ufactory.SimulatorSupportTest do
       assert {:error, :closed} = Simulator.prepare_arm(client)
     end
 
+    test "prepare_arm leaves the existing collision setting untouched by default" do
+      {client, peer} = command_pair()
+      setup = Task.async(fn -> Simulator.prepare_arm(client) end)
+      expect_setup(peer)
+      expect_frame(peer, Protocol.cmd_set_state(5, 0))
+      assert :ok = Task.await(setup)
+      assert {:error, :timeout} = :gen_tcp.recv(peer, 0, 0)
+    end
+
     test "prepare_arm sends the complete sequence with the requested collision setting" do
       {client, peer} = command_pair()
       setup = Task.async(fn -> Simulator.prepare_arm(client, self_collision_check: true) end)
-
-      for frame <- [
-            Protocol.cmd_clean_error(0),
-            Protocol.cmd_clean_warn(1),
-            Protocol.cmd_enable(2, true),
-            Protocol.cmd_set_mode(3, 0),
-            Protocol.cmd_set_self_collision_check(4, true),
-            Protocol.cmd_set_state(5, 0)
-          ],
-          do: expect_frame(peer, frame)
-
+      expect_setup(peer)
+      expect_frame(peer, Protocol.cmd_set_self_collision_check(4, true))
+      expect_frame(peer, Protocol.cmd_set_state(5, 0))
       assert :ok = Task.await(setup)
     end
 
@@ -242,6 +261,21 @@ defmodule BB.Ufactory.SimulatorSupportTest do
 
         assert {:ok, ^expected} = Task.await(probe)
       end
+    end
+
+    test "the default reachability tolerance accepts exactly 25 mm of translation error" do
+      {client, peer} = command_pair()
+      pose = {300.0, 0.0, 150.0, 0.0, 0.0, 0.0}
+      probe = Task.async(fn -> Simulator.reachable?(client, pose) end)
+      reply(peer, Protocol.cmd_get_ik(0, pose), <<0::224>>)
+
+      reply(
+        peer,
+        Protocol.cmd_get_fk(1, List.duplicate(0.0, 7)),
+        <<315.0::float-little-32, 20.0::float-little-32, 150.0::float-little-32, 0::96>>
+      )
+
+      assert {:ok, true} = Task.await(probe)
     end
 
     test "snapshot and stream waits preserve errors and respect a short timeout" do
