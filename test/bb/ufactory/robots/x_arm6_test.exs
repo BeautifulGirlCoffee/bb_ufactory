@@ -109,6 +109,10 @@ defmodule BB.Ufactory.Robots.XArm6Test do
   describe "use BB.Ufactory.Robots.XArm6" do
     alias BB.Ufactory.Robots.XArm6Test.{QuickStart, WithAccessories}
 
+    defmodule NoCartesian do
+      use BB.Ufactory.Robots.XArm6, cartesian: false
+    end
+
     test "quick-start module defines the full 6-joint robot" do
       robot = QuickStart.robot()
 
@@ -125,10 +129,6 @@ defmodule BB.Ufactory.Robots.XArm6Test do
     end
 
     test "cartesian: false omits the cartesian actuator" do
-      defmodule NoCartesian do
-        use BB.Ufactory.Robots.XArm6, cartesian: false
-      end
-
       refute Map.has_key?(NoCartesian.robot().actuators, :cartesian)
     end
 

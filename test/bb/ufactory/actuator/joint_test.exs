@@ -23,6 +23,13 @@ defmodule BB.Ufactory.Actuator.JointTest do
   @j2_lower -2.059488
   @j2_upper 2.094395
 
+  defmodule TransmissionRobot do
+    # Minimal robot/0 shape — init only reads .actuators[name].transmission.
+    def robot do
+      %{actuators: %{motor: %{name: :motor, joint: :j2, transmission: %{reduction: 2.0}}}}
+    end
+  end
+
   defp make_ets do
     ets = TestRobot.make_ets()
     :ets.insert(ets, {:arm_epoch, @epoch})
@@ -168,13 +175,6 @@ defmodule BB.Ufactory.Actuator.JointTest do
     end
 
     test "refuses a robot that declares a transmission on the actuator" do
-      defmodule TransmissionRobot do
-        # Minimal robot/0 shape — init only reads .actuators[name].transmission.
-        def robot do
-          %{actuators: %{motor: %{name: :motor, joint: :j2, transmission: %{reduction: 2.0}}}}
-        end
-      end
-
       ets = make_ets()
 
       BB.Process
